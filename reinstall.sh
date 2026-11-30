@@ -165,19 +165,6 @@ CURL_MAX_TIME=120
 BIG_MAX_TIME=900
 BIG_TOTAL_BUDGET=1800
 
-# 是否保留 HTTPS 证书校验。
-# 这里不做自动降级：TLS 失败就切换镜像，而不是绕过证书验证。
-# 自动 --insecure 会让「镜像选择」失去可信性（中间人可以冒充镜像），
-# 也会把安装器的信任根引入建立在不校验的连接上。
-# 若宿主缺少 CA，应先安装 ca-certificates，而不是关掉校验。
-curl_tls_args() {
-    # 目前恒不返回 --insecure；保留函数是为了让将来的显式开关只有一处入口。
-    # shellcheck disable=SC2154
-    if [ "${curl_insecure:-}" = 1 ]; then
-        echo --insecure
-    fi
-}
-
 curl() {
     is_have_cmd curl || install_pkg curl
 
@@ -185,8 +172,7 @@ curl() {
     grep -o 'http[^ ]*' <<<"$@" >&2 || true
     local i ret
     for i in $(seq 5); do
-        # shellcheck disable=SC2046
-        if command curl $(curl_tls_args) \
+        if command curl \
             --connect-timeout "$CURL_CONNECT_TIMEOUT" \
             --max-time "$CURL_MAX_TIME" \
             -f "$@"; then
@@ -217,8 +203,7 @@ curl_big() {
     grep -o 'http[^ ]*' <<<"$@" >&2 || true
     local i ret
     for i in $(seq 3); do
-        # shellcheck disable=SC2046
-        if command curl $(curl_tls_args) \
+        if command curl \
             --connect-timeout 15 \
             --max-time "$BIG_MAX_TIME" \
             --speed-limit 1024 --speed-time 120 \
@@ -254,7 +239,7 @@ download_file() {
         expect_sha=$2
         shift 2
     fi
-    local url tmp_file deadline cost started actual_sha
+    local url tmp_file deadline cost started url_started actual_sha
 
     # 整个文件（跨所有镜像）的总预算，避免镜像逐个超时导致总耗时失控
     started=$(date +%s)
@@ -533,8 +518,7 @@ url_ok() {
     connect_timeout=$max_time
     [ "$connect_timeout" -gt 6 ] && connect_timeout=6
 
-    # shellcheck disable=SC2046
-    code=$(command curl $(curl_tls_args) \
+    code=$(command curl \
         --connect-timeout "$connect_timeout" --max-time "$max_time" \
         --max-redirs 5 --proto-redir '=https,http' \
         -sSL -o /dev/null -w '%{http_code}' "$url" 2>/dev/null) || return 1
