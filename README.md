@@ -89,12 +89,75 @@ bash reinstall.sh debian --ssh-key "ssh-ed25519 AAAA..."
 | **默认密码** | 安装结束时在终端**随机生成并显示**，请务必截图或记录！ |
 | **文件系统** | **Btrfs**（Zstd 压缩，默认等级 3；Debian 11–13 可设置 1–15） |
 | **分区方案** | 自动扩容根分区以利用所有空间，**无 Swap 分区**。 |
+| **软件源** | 国内优先南京大学镜像（主源 `debian`、安全源 `debian-security`），探测失败自动回退清华 / 中科大，再失败回退官方源。 |
 | **最低内存** | Debian 9–11：512MB；Debian 12–13：256MB。内存不超过 256MB 时，硬件必须支持云内核，不能使用 `--no-cloud-kernel`。 |
 | **目标磁盘** | `/`、独立 `/boot` 和 EFI 分区必须位于同一块物理磁盘，否则脚本会停止。 |
 
 Debian 9–11 使用 Freexian ELTS 安装源；Debian 11 的官方 LTS 已于 2026 年 8 月结束。默认仍安装最新的 Debian 13。
 
+关于 ELTS（Extended LTS）需要区分两个不同的东西：
+
+- **安装器源（udeb）**：Debian 9–11 的安装器组件只有 Freexian 提供，安装阶段始终使用它。
+- **安装后的 APT 源**：国内优先南京大学 `debian-elts`（它是完整仓库，含 main/contrib/non-free），覆盖不全时回退 Freexian。
+
+两者的架构覆盖并不完全一致，需要注意：
+
+| 版本 | 官方 LTS | Freexian ELTS 架构 | 南大 debian-elts |
+| :--- | :--- | :--- | :--- |
+| Debian 9 stretch | 已结束 | amd64 / i386 / armhf / arm64 | amd64 / i386 / armhf（**无 arm64**） |
+| Debian 10 buster | 已结束 | amd64 / i386 / armhf / arm64 | amd64 / i386 / armhf / arm64 |
+| Debian 11 bullseye | 已结束 | amd64 / arm64 / armhf / i386 | **无 bullseye**（回退 Freexian） |
+
+因此 **Debian 9 arm64 安装后会自动使用 Freexian 源**，南大镜像没有 arm64 索引；Debian 11 也一律使用 Freexian 源。其余组合优先使用国内镜像。
+
+ELTS 阶段已没有官方 `-security` / `-updates` 套件，安装器不会再生成这些条目，安全更新由 ELTS 源本身提供。
+
 安装界面会同步到可用的 VNC/本地终端和串口（Debian 10–13）；安装日志位于 tty4。网络探测会在 IP 可达但域名访问失败时尝试公共 DNS，保留原有多 IPv6 地址配置。Debian 13 云内核支持 AHCI，腾讯云磁盘会自动限制单次 I/O 大小以兼容其存储设备。
+
+安装期不再执行 `apt-get upgrade`（`pkgsel/upgrade=none`），装完系统后请自行 `apt update && apt upgrade`。安装器相关步骤（partman-btrfs、临时 Swapfile、软件源替换等）会把进度写入 `/var/log/syslog`，可用 `tty4` 或 `logger -t reinstall` 过滤查看。
+
+**安装完成后建议执行一次完整升级**（安装阶段为了缩短耗时跳过了）：
+
+```bash
+apt-get update
+apt-get full-upgrade
+```
+
+安装阶段的这一取舍不影响安全机制：APT 的 GPG 签名校验全程开启，安全源（`<codename>-security`）在 Debian 12/13 上正常生成，ELTS 版本的安全更新由 ELTS 源提供。
+
+### 安装后验收
+
+重装完成后登录，用以下命令确认各项配置（任何一项异常都说明安装阶段出了问题）：
+
+```bash
+# 1. 软件源：12/13 应有 <codename>-security；9-11 应为 ELTS 源且不含 -security
+cat /etc/apt/sources.list
+ls /etc/apt/sources.list.d/
+
+# 2. 源可用性（必须无 404/签名错误）
+apt-get update
+
+# 3. Btrfs 子卷布局：根应为 @，不应出现 @rootfs
+btrfs subvolume list /
+
+# 4. Zstd 挂载参数与 fstab 一致性
+findmnt -no FSTYPE,OPTIONS /
+grep -E '\s/\s' /etc/fstab
+
+# 5. Btrfs 工具
+dpkg -l btrfs-progs | tail -1
+
+# 6. 临时 swapfile 应已被清理，不留 swap 条目
+swapon --show
+ls -l /swapfile 2>/dev/null || echo "no leftover swapfile (OK)"
+
+# 7. SSH
+systemctl is-active ssh
+ss -lntp | grep -E ':22|sshd'
+
+# 8. 时间同步（Debian 11+ 独立安装；9/10 由 systemd 自带）
+timedatectl status
+```
 
 ## ⚙️ 前置依赖
 

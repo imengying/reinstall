@@ -142,16 +142,43 @@ error_and_exit() {
     exit 1
 }
 
+# 连接超时与整体超时分开配置。
+# 小文件（索引、脚本、key）不允许无限等待，否则安装界面会一直停在 Retrieving。
+CURL_CONNECT_TIMEOUT=10
+CURL_MAX_TIME=300
+
+# 是否保留 HTTPS 证书校验。
+# 上游这里一律用 --insecure（兼容老宿主缺少 CA）；本项目改为默认校验，
+# 仅在「本次调用」因证书校验失败（curl 退出码 60）时才降级重试一次。
+# 降级状态不跨调用传播：任何 HTTP 地址成功都不会把整个会话变成不校验。
+curl_tls_args() {
+    if [ "$1" = insecure ]; then
+        echo --insecure
+    fi
+}
+
 curl() {
     is_have_cmd curl || install_pkg curl
 
     # 使用手动重试，兼容较旧的 curl 实现
-    grep -o 'http[^ ]*' <<<"$@" >&2
+    grep -o 'http[^ ]*' <<<"$@" >&2 || true
+    local insecure=
     for i in $(seq 5); do
-        if command curl --insecure --connect-timeout 10 -f "$@"; then
+        # shellcheck disable=SC2046
+        if command curl $(curl_tls_args "$insecure") \
+            --connect-timeout "$CURL_CONNECT_TIMEOUT" \
+            --max-time "$CURL_MAX_TIME" \
+            -f "$@"; then
             return
         else
             ret=$?
+            # 60 = 证书校验失败。仅本次调用降级重试。
+            if [ $ret -eq 60 ] && [ "$insecure" != insecure ]; then
+                warn "TLS verification failed for this URL; retrying once without verification."
+                insecure=insecure
+                i=$((i - 1))
+                continue
+            fi
             # 403 404 错误，或者达到重试次数
             if [ $ret -eq 22 ] || [ $i -eq 5 ]; then
                 return $ret
@@ -159,6 +186,86 @@ curl() {
             sleep 1
         fi
     done
+}
+
+# 大文件（内核 / initrd / firmware）使用更长的整体超时，
+# 但仍在传输停滞时主动中止，避免卡死在 Retrieving 状态。
+# --speed-limit/--speed-time：低于 1KB/s 持续 120 秒即视为停滞。
+curl_big() {
+    is_have_cmd curl || install_pkg curl
+
+    grep -o 'http[^ ]*' <<<"$@" >&2 || true
+    local insecure=
+    for i in $(seq 3); do
+        # shellcheck disable=SC2046
+        if command curl $(curl_tls_args "$insecure") \
+            --connect-timeout 15 \
+            --max-time 3600 \
+            --speed-limit 1024 --speed-time 120 \
+            --retry 2 --retry-delay 3 \
+            -f "$@"; then
+            return
+        else
+            ret=$?
+            if [ $ret -eq 60 ] && [ "$insecure" != insecure ]; then
+                warn "TLS verification failed for this URL; retrying once without verification."
+                insecure=insecure
+                i=$((i - 1))
+                continue
+            fi
+            if [ $ret -eq 22 ] || [ $i -eq 3 ]; then
+                return $ret
+            fi
+            sleep 2
+        fi
+    done
+}
+
+# 按顺序尝试多个镜像地址下载同一个文件。
+# 安全要求：
+#   - 每个镜像使用独立的临时文件，绝不跨镜像续传；
+#   - 失败立即删除残缺文件；
+#   - 非 2xx 由 curl -f 判定为失败；
+#   - 校验通过后用原子 mv 替换目标文件。
+# 用法: download_file <目标文件> [--sha256 <hash>] <url1> [url2 ...]
+download_file() {
+    local dest=$1
+    shift
+    local expect_sha=
+    if [ "$1" = --sha256 ]; then
+        expect_sha=$2
+        shift 2
+    fi
+    local url tmp_file
+
+    for url in "$@"; do
+        [ -n "$url" ] || continue
+        # 每个镜像独立临时文件，避免把上一个源的半截内容当成本源的续传
+        tmp_file=$dest.part.$RANDOM
+        info false "Download: $url"
+        rm -f "$tmp_file"
+        if curl_big -Lo "$tmp_file" "$url"; then
+            if [ -n "$expect_sha" ]; then
+                local actual_sha
+                actual_sha=$(sha256sum "$tmp_file" 2>/dev/null | awk '{print $1}')
+                if [ "$actual_sha" != "$expect_sha" ]; then
+                    warn "SHA256 mismatch for $url (expected $expect_sha, got ${actual_sha:-none})"
+                    rm -f "$tmp_file"
+                    continue
+                fi
+                info false "SHA256 verified: $dest"
+            fi
+            mv -f "$tmp_file" "$dest"
+            info false "Downloaded: $dest"
+            return 0
+        fi
+        warn "Download failed, trying next mirror if any: $url"
+        rm -f "$tmp_file"
+    done
+
+    rm -f "$tmp_file"
+    error "All download sources failed for $dest"
+    return 1
 }
 
 is_in_china() {
@@ -379,6 +486,93 @@ set_var() {
     printf -v "$1" '%s' "$2"
 }
 
+# 简单可用性检测：只看能否拿到指定文件，不做 ping。
+# 连接超时 6 秒、整体 12 秒。
+url_ok() {
+    local url=$1
+    # 证书异常时降级重试一次，避免老宿主因为 CA 过旧而误判镜像不可用。
+    # shellcheck disable=SC2046
+    command curl $(curl_tls_args) --connect-timeout 6 --max-time 12 -fsI "$url" >/dev/null 2>&1 && return 0
+    # shellcheck disable=SC2046
+    command curl $(curl_tls_args insecure) --connect-timeout 6 --max-time 12 -fsI "$url" >/dev/null 2>&1
+}
+
+# 镜像探测的全局时间预算（秒）。
+# 不设预算时，4 个主源候选 × 3 个探测点 × 12s + 4 个安全源候选 × 2 × 12s
+# 最坏要等 240 秒，用户会以为安装卡死。这里限制总耗时：
+#   - 超过预算就不再探测新候选；
+#   - 已经选中的镜像仍然有效。
+MIRROR_PROBE_BUDGET=90
+mirror_probe_deadline=
+
+probe_budget_init() {
+    mirror_probe_deadline=$(($(date +%s) + MIRROR_PROBE_BUDGET))
+}
+
+probe_budget_left() {
+    local now
+    now=$(date +%s)
+    if [ -z "$mirror_probe_deadline" ]; then
+        probe_budget_init
+        now=$(date +%s)
+    fi
+    echo $((mirror_probe_deadline - now))
+}
+
+# 校验一个 Debian 主镜像是否真的能用于安装。
+# 必须同时满足：
+#   1. 有该 suite 的 Release
+#   2. 有该架构的 binary-<arch>/Release（choose-mirror 的 check_arch 会读它）
+#   3. 有安装器 udeb 索引（base-installer / anna 要下载 udeb）
+mirror_ok_for_install() {
+    local mirror=$1 codename=$2 arch=$3 proto=${4:-http}
+
+    url_ok "$proto://$mirror/dists/$codename/Release" &&
+        url_ok "$proto://$mirror/dists/$codename/main/binary-$arch/Release" &&
+        url_ok "$proto://$mirror/dists/$codename/main/debian-installer/binary-$arch/Packages.gz"
+}
+
+# 校验安全源：只需要 suite 的 Release 和该架构的软件包索引。
+# Debian 11 及以前的安全源套件名是 <codename>/updates，之后是 <codename>-security。
+mirror_ok_for_security() {
+    local mirror=$1 codename=$2 arch=$3 proto=${4:-https}
+    local suite
+
+    case "$codename" in
+    stretch | buster) suite="$codename/updates" ;;
+    *) suite="$codename-security" ;;
+    esac
+
+    url_ok "$proto://$mirror/dists/$suite/Release" &&
+        url_ok "$proto://$mirror/dists/$suite/main/binary-$arch/Release"
+}
+
+# 按候选顺序挑选第一个可用的镜像，全部失败时返回 1。
+# 受全局时间预算约束：预算耗尽后不再尝试新候选（宁可用已知可用的源，
+# 也不要让用户在镜像探测上等几分钟）。
+pick_first_ok() {
+    local check=$1 proto=$2
+    shift 2
+    local candidate
+
+    probe_budget_init
+    for candidate in "$@"; do
+        [ -n "$candidate" ] || continue
+        if [ "$(probe_budget_left)" -le 0 ]; then
+            warn "Mirror probe budget exhausted (${MIRROR_PROBE_BUDGET}s); skipping: $candidate"
+            break
+        fi
+        if "$check" "$candidate" "$codename" "$basearch_alt" "$proto"; then
+            info false "Mirror selected: $candidate"
+            printf '%s\n' "$candidate"
+            return 0
+        fi
+        warn "Mirror unusable, trying next: $candidate"
+    done
+    return 1
+}
+
+
 setos() {
     local step=$1
     local distro=$2
@@ -426,32 +620,122 @@ Continue?
             fi
         fi
 
-        # udeb_mirror 安装时的源
-        # deb_mirror 安装后要修改成的源
+        # 主软件源 / 安全更新源 / 安装器 udeb 源 / 内核 initrd 源 / firmware 源
+        # 分别管理，不再把同一个 URL 套用到所有用途。
+        #
+        # Debian 11 及以前（ELTS 阶段）：
+        #   - 官方安全源 <codename>/updates 已下线，apt-setup 仍会拼出旧的套件名，
+        #     因此必须关闭 security 服务，否则安装期就是一次注定失败的验证。
+        #   - 国内没有 Freexian 安装器镜像（含安装器 udeb），故 udeb/initrd 用官方源。
+        #   - 安装完成后把源切换到国内 ELTS 镜像。
+        # 注意：NJU debian-elts 虽然是完整仓库（main contrib non-free，
+        # 带 Release.gpg / InRelease，来源标注 Origin: Freexian），但覆盖不全：
+        #   - 没有 bullseye（dists/bullseye 404）
+        #   - stretch 只有 amd64/i386/armhf，**没有 arm64**
+        #     （Freexian 的 stretch 有 arm64，实测 1533 个包）
+        # 因此只在「该版本 + 该架构」都确实存在时才使用 NJU，否则回退 Freexian。
+        elts_mirror_cn=
+        case "$releasever:$basearch_alt" in
+        9:amd64 | 10:amd64 | 10:arm64) elts_mirror_cn=mirror.nju.edu.cn/debian-elts ;;
+        9:arm64) warn "NJU debian-elts has no Debian 9 arm64; using Freexian ELTS." ;;
+        esac
+
         if is_debian_elts; then
+            # Freexian 是唯一提供 Debian 9-11 安装器组件（udeb）的源。
+            # 注意：这是「安装器源」，与下面安装完成后使用的 APT 源是两回事。
+            udeb_mirror=deb.freexian.com/extended-lts
+            if is_in_china && [ -n "$elts_mirror_cn" ]; then
+                deb_mirror=$elts_mirror_cn
+            else
+                deb_mirror=deb.freexian.com/extended-lts
+            fi
+            # 内核/initrd 用带安装器的归档源（Freexian 不提供 netboot）
             if is_in_china; then
-                # https://github.com/tuna/issues/issues/1999
-                # nju 也没同步
-                udeb_mirror=deb.freexian.com/extended-lts
-                deb_mirror=mirror.nju.edu.cn/debian-elts
                 initrd_mirror=mirror.nju.edu.cn/debian-archive/debian
             else
-                # 按道理不应该用官方源，但找不到其他源
-                udeb_mirror=deb.freexian.com/extended-lts
-                deb_mirror=deb.freexian.com/extended-lts
                 initrd_mirror=archive.debian.org/debian
             fi
+            # ELTS 阶段官方 security 已下线，由 ELTS 源本身承担安全更新，
+            # 不能再生成官方 security 条目，也不能因此丢掉 ELTS 源。
+            security_mirror=
         else
+            # 主源：国内优先 NJU，失败依次回退其它国内镜像，最后回退官方源。
             if is_in_china; then
-                # ftp.cn.debian.org 不在国内还严重丢包
-                # https://www.itdog.cn/ping/ftp.cn.debian.org
-                mirror=mirror.nju.edu.cn/debian
+                mirror=$(pick_first_ok mirror_ok_for_install http \
+                    mirror.nju.edu.cn/debian \
+                    mirrors.tuna.tsinghua.edu.cn/debian \
+                    mirrors.ustc.edu.cn/debian \
+                    deb.debian.org/debian) || mirror=
+                if [ -z "$mirror" ]; then
+                    # 探测预算耗尽或全部不可用时，回退官方源再试一次；
+                    # 官方源也不通才报错，避免因探测预算导致本可安装的环境失败。
+                    warn "No mirror passed probing; falling back to deb.debian.org/debian."
+                    mirror=deb.debian.org/debian
+                    if ! mirror_ok_for_install "$mirror" "$codename" "$basearch_alt" http; then
+                        error_and_exit "No usable Debian mirror found for $codename ($basearch_alt)."
+                    fi
+                fi
             else
                 mirror=deb.debian.org/debian # fastly
+                if ! mirror_ok_for_install "$mirror" "$codename" "$basearch_alt" http; then
+                    if url_ok "https://$mirror/dists/$codename/Release"; then
+                        warn "Mirror probe failed but release exists; continuing with $mirror"
+                    else
+                        error_and_exit "Debian mirror unreachable: $mirror"
+                    fi
+                fi
             fi
             udeb_mirror=$mirror
             deb_mirror=$mirror
             initrd_mirror=$mirror
+
+            # 安全源：主机名配置，apt-setup 会自动拼接 /debian-security。
+            if is_in_china; then
+                # 安全源探测预算单独给一份，避免主源探测把预算吃光后
+                # 直接丢掉安全更新（那只会在装机后才发现系统没有安全源）。
+                probe_budget_init
+                security_mirror=$(pick_first_ok mirror_ok_for_security https \
+                    mirror.nju.edu.cn/debian-security \
+                    mirrors.tuna.tsinghua.edu.cn/debian-security \
+                    mirrors.ustc.edu.cn/debian-security \
+                    security.debian.org/debian-security) || security_mirror=
+                if [ -z "$security_mirror" ]; then
+                    # 回退官方安全源；仍不通才关闭安全服务并明确告警。
+                    if mirror_ok_for_security security.debian.org/debian-security "$codename" "$basearch_alt" https; then
+                        warn "No security mirror passed probing; using security.debian.org."
+                        security_mirror=security.debian.org/debian-security
+                    else
+                        warn "No usable Debian security mirror found; disabling security service."
+                    fi
+                fi
+            else
+                if mirror_ok_for_security security.debian.org/debian-security "$codename" "$basearch_alt" https; then
+                    security_mirror=security.debian.org/debian-security
+                elif mirror_ok_for_security "$mirror" "$codename" "$basearch_alt" http; then
+                    security_mirror=$mirror
+                else
+                    warn "No usable Debian security mirror found; disabling security service."
+                    security_mirror=
+                fi
+            fi
+        fi
+
+        # 安全源的 debconf 只接受主机名，去掉 /debian-security 后缀。
+        case "$security_mirror" in
+        '') security_host= ;;
+        *) security_host=${security_mirror%%/*} ;;
+        esac
+
+        # ELTS 的 Freexian 源没有 -updates/-security 套件，必须整体关闭
+        # apt-setup 的 service 生成器，否则安装期会弹「无法访问仓库」。
+        # 这里只打标记，真正的 debconf-set 在 preseed/early_command 里做，
+        # 因为内核命令行传空值会被 env2debconf 丢弃。
+        # shellcheck disable=SC2034
+        # disable_apt_services 由 build_extra_cmdline 读取，传给安装器
+        if is_debian_elts || [ -z "$security_mirror" ]; then
+            disable_apt_services=1
+        else
+            disable_apt_services=0
         fi
 
         # firmware 下载源
@@ -480,6 +764,8 @@ Continue?
         initrd_dir=dists/$codename/main/installer-$basearch_alt/current/images/netboot/debian-installer/$basearch_alt
 
         set_osvar udeb_mirror "$udeb_mirror"
+        # 单独保存 netboot 目录，供后续构建回退地址使用
+        set_osvar initrd_subdir "$initrd_dir"
         set_osvar vmlinuz "https://$initrd_mirror/$initrd_dir/linux"
         set_osvar initrd "https://$initrd_mirror/$initrd_dir/initrd.gz"
         set_osvar ks "$confhome/debian.cfg"
@@ -1325,10 +1611,10 @@ build_extra_cmdline() {
     # https://answers.launchpad.net/ubuntu/+question/249456
     # https://salsa.debian.org/installer-team/rootskel/-/blob/master/src/lib/debian-installer-startup.d/S02module-params?ref_type=heads
     for key in confhome force_cn main_disk \
-        elts deb_mirror \
+        elts deb_mirror security_host disable_apt_services \
         ssh_port hostname timezone bbr ethx; do
         value=${!key}
-        if [ "$key" = bbr ] || [ "$key" = ethx ]; then
+        if [ "$key" = bbr ] || [ "$key" = ethx ] || [ "$key" = disable_apt_services ]; then
             if [ -n "$value" ]; then
                 extra_cmdline+=" extra_$key=$value"
             fi
@@ -1361,9 +1647,10 @@ build_nextos_cmdline() {
     nextos_cmdline+=" mirror/http/hostname=${nextos_udeb_mirror%/*}"
     nextos_cmdline+=" mirror/http/directory=/${nextos_udeb_mirror##*/}"
     nextos_cmdline+=" base-installer/kernel/image=$nextos_kernel"
-    # elts 的 debian 不能用 security 源，否则安装过程会提示无法访问
-    if is_debian_elts; then
-        nextos_cmdline+=" apt-setup/services-select="
+    # 安全源主机名（debconf 只接受主机名，apt-setup 会补 /debian-security）
+    # 为空时使用官方默认值，由 preseed 里的 debconf 设置负责关闭服务。
+    if [ -n "$security_host" ]; then
+        nextos_cmdline+=" apt-setup/security_host=$security_host"
     fi
     if [ "${nextos_releasever:-0}" -ge 13 ]; then
         nextos_cmdline+=" systemd.ssh_auto=no"
@@ -2162,11 +2449,33 @@ esac
 
 # 所有资源直接从 GitHub 获取
 
+# 阶段耗时统计：把每个阶段写到 /reinstall.log，便于定位慢在哪一步。
+# 只在宿主阶段使用，不进入安装器。
+phase_start_time=
+phase_start() {
+    phase_name=$1
+    phase_start_time=$(date +%s)
+    info "$phase_name"
+}
+phase_end() {
+    local now cost
+    [ -n "$phase_start_time" ] || return 0
+    now=$(date +%s)
+    cost=$((now - phase_start_time))
+    echo "===== phase $phase_name took ${cost}s =====" >&2
+    phase_start_time=
+}
+
 # 检查内存
+phase_start 'check ram'
 check_ram
+phase_end
 
 # 仅支持 Debian 安装器路径
+# 镜像探测也计入耗时：国内网络差时这一步可能最慢
+phase_start 'select mirrors'
 setos nextos $distro $releasever
+phase_end
 
 # 删除上次残留的引导条目（EFI 场景）
 # 防止重复运行后仍然进入旧的 reinstall 菜单项
@@ -2204,15 +2513,55 @@ if command -v kexec >/dev/null 2>&1; then
 fi
 
 # 下载 nextos 内核
-info download vmlnuz and initrd
-curl -Lo /reinstall-vmlinuz $nextos_vmlinuz
-curl -Lo /reinstall-initrd $nextos_initrd
-if is_use_firmware; then
-    curl -Lo /reinstall-firmware $nextos_firmware
+# 每个文件按候选镜像顺序尝试，失败的源会被跳过，避免反复重试同一个源。
+phase_start 'download vmlinuz and initrd'
+vmlinuz_urls="$nextos_vmlinuz"
+initrd_urls="$nextos_initrd"
+
+# ELTS 的主源只有归档镜像能提供 netboot，追加归档作为回退。
+# shellcheck disable=SC2154
+if is_debian_elts; then
+    alt=archive.debian.org/debian
+    vmlinuz_urls+=" https://$alt/$nextos_initrd_subdir/linux"
+    initrd_urls+=" https://$alt/$nextos_initrd_subdir/initrd.gz"
 fi
 
+# 镜像的 images/ 目录带 SHA256SUMS，用于校验 linux / initrd.gz。
+# 注意：清单里同时有 cdrom/、hd-media/、netboot/gtk/ 等多套文件，
+# 必须精确匹配 netboot/debian-installer/<arch>/ 下的那个，否则会校验错对象。
+# 拿不到清单时只告警不阻断，拿到清单就强制校验。
+fetch_netboot_sha256() {
+    local sums_url=$1 name=$2 arch=$3
+    local sums
+
+    sums=$(curl -L "$sums_url" 2>/dev/null) || return 1
+    [ -n "$sums" ] || return 1
+    printf '%s\n' "$sums" |
+        awk -v want="./netboot/debian-installer/$arch/$name" '$2 == want { print $1; exit }'
+}
+
+# SHA256SUMS 位于 images/ 目录（netboot/ 的上一级）
+sums_url=https://$initrd_mirror/${nextos_initrd_subdir%%/netboot/*}/SHA256SUMS
+vmlinuz_sha=$(fetch_netboot_sha256 "$sums_url" linux "$basearch_alt") || vmlinuz_sha=
+initrd_sha=$(fetch_netboot_sha256 "$sums_url" initrd.gz "$basearch_alt") || initrd_sha=
+if [ -n "$vmlinuz_sha" ] && [ -n "$initrd_sha" ]; then
+    info false "Using SHA256SUMS from $sums_url"
+    download_file /reinstall-vmlinuz --sha256 "$vmlinuz_sha" $vmlinuz_urls || exit 1
+    download_file /reinstall-initrd --sha256 "$initrd_sha" $initrd_urls || exit 1
+else
+    warn "SHA256SUMS unavailable for this mirror; downloaded installer files are not checksum-verified."
+    download_file /reinstall-vmlinuz $vmlinuz_urls || exit 1
+    download_file /reinstall-initrd $initrd_urls || exit 1
+fi
+if is_use_firmware; then
+    download_file /reinstall-firmware $nextos_firmware || exit 1
+fi
+phase_end
+
 # 修改 debian initrd
+phase_start 'modify initrd'
 mod_initrd
+phase_end
 
 # 配置下一次启动项（grub/extlinux）
 
