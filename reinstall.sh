@@ -2644,7 +2644,9 @@ fetch_netboot_sums() {
 # SHA256SUMS 位于 images/ 目录（netboot/ 的上一级）
 sums_url=https://$initrd_mirror/${nextos_initrd_subdir%%/netboot/*}/SHA256SUMS
 sums_file=$tmp/netboot-SHA256SUMS
-sums_state=2
+# 注意：不要写成 "cmd || state=$?"，那样成功时 state 会保留初值，
+# 从而把正常情况误判成网络失败。
+sums_state=0
 fetch_netboot_sums "$sums_url" "$basearch_alt" "$sums_file" || sums_state=$?
 vmlinuz_sha=
 initrd_sha=
