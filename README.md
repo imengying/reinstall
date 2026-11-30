@@ -75,7 +75,14 @@ bash reinstall.sh debian --no-cloud-kernel
 bash reinstall.sh debian --jsdelivr
 
 # 指定固定密码 (不推荐，建议使用默认随机密码)
-bash reinstall.sh debian --password "MySecurePassword123!"
+bash reinstall.sh debian --password 'MySecurePassword123!'
+
+# 密码含特殊字符时**务必用单引号**。双引号里 bash 会先展开 $变量、`命令`
+# 和 !历史，例如 "a$7b!1c" 会被改写成别的内容，且脚本无法察觉：
+# bash reinstall.sh debian --password 'edz%h$7&dv8!1tOZS@'
+#
+# 更稳妥的做法是不传 --password，由脚本交互式询问（推荐）：
+#   bash reinstall.sh debian
 
 # 导入 SSH 公钥 (直接提供)
 bash reinstall.sh debian --ssh-key "ssh-ed25519 AAAA..."

@@ -85,7 +85,8 @@ trap_err() {
 }
 
 usage_and_exit() {
-    cat <<EOF
+    # 引号定界符：正文含 $ 和 ` 字样，不能被 shell 展开
+    cat <<'EOF'
 Usage: ./reinstall.sh debian [9|10|11|12|13]
 
        Options:        [--password  PASSWORD]
@@ -98,6 +99,16 @@ Usage: ./reinstall.sh debian [9|10|11|12|13]
                        [--bbr]
                        [--ethx]
                        [--jsdelivr]
+
+WARNING: --password is parsed by your shell before this script sees it.
+         Inside double quotes bash expands $var, `cmd` and !history, so a
+         password like "a$7b!1c" silently becomes something else.
+         Quote with SINGLE quotes, or just omit --password and type it when
+         prompted (recommended; also keeps it out of shell history).
+
+         注意：--password 的值会先经过 shell 解析。双引号内的 $变量、`命令`
+         和 !历史 都会被展开，例如 "a$7b!1c" 会被改写成别的字符串。
+         含特殊字符时请使用单引号，或省略 --password 由脚本交互式询问（推荐）。
 
 EOF
     exit 1
@@ -243,7 +254,7 @@ download_file() {
         expect_sha=$2
         shift 2
     fi
-    local url tmp_file deadline cost started
+    local url tmp_file deadline cost started actual_sha
 
     # 整个文件（跨所有镜像）的总预算，避免镜像逐个超时导致总耗时失控
     started=$(date +%s)
@@ -262,7 +273,6 @@ download_file() {
         url_started=$(date +%s)
         if curl_big -Lo "$tmp_file" "$url"; then
             if [ -n "$expect_sha" ]; then
-                local actual_sha
                 actual_sha=$(sha256sum "$tmp_file" 2>/dev/null | awk '{print $1}')
                 if [ "$actual_sha" != "$expect_sha" ]; then
                     warn "SHA256 mismatch for $url (expected $expect_sha, got ${actual_sha:-none})"
@@ -281,7 +291,6 @@ download_file() {
         rm -f "$tmp_file"
     done
 
-    rm -f "$tmp_file"
     error "All download sources failed for $dest (total $(( $(date +%s) - started ))s)"
     return 1
 }
@@ -2360,6 +2369,11 @@ while true; do
         ;;
     --passwd | --password)
         [ -n "$2" ] || error_and_exit "Need value for $1"
+        # 值可能已被 shell 改写（双引号里的 $、`、!）。
+        # 这里无法还原，只在看起来可疑时提醒用户改用单引号。
+        case "$2" in
+        *' '*) warn "--password contains a space; quote it with SINGLE quotes if that was not intended." ;;
+        esac
         password=$2
         shift 2
         ;;
@@ -2599,8 +2613,8 @@ fi
 # 必须精确匹配 netboot/debian-installer/<arch>/ 下的那个，否则会校验错对象。
 #
 # 这里刻意不复用 curl()：清单只有几 KB，必须用短超时且只请求一次。
-# 复用 curl() 会让「5 次 × 300 秒」变成一次最长 25 分钟的等待，
-# 而同时取 linux 和 initrd 会导致重复下载同一份清单。
+# 复用 curl() 的重试逻辑会让一次取清单放大成数分钟等待，
+# 而分别取 linux 和 initrd 会导致重复下载同一份清单。
 # 返回值：0 = 已解析；1 = 确认不存在(404)；2 = 网络/TLS/5xx 等暂时性失败
 SUMS_CONNECT_TIMEOUT=8
 SUMS_MAX_TIME=20
