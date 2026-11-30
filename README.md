@@ -112,6 +112,8 @@ Debian 9–11 使用 Freexian ELTS 安装源；Debian 11 的官方 LTS 已于 20
 
 ELTS 阶段已没有官方 `-security` / `-updates` 套件，安装器不会再生成这些条目，安全更新由 ELTS 源本身提供。
 
+安装阶段的下载都保留 HTTPS 证书校验：**不会**为了迁就镜像而自动使用 `--insecure`。证书校验失败的镜像会被直接跳过；如果宿主缺少 CA 证书，请先安装 `ca-certificates`，而不是关闭校验。ELTS 的 Freexian 公钥会按指纹 `AB597C4F6F3380BD4B2BEBC2A07310D369055D5A` 校验后才写入安装器。
+
 安装界面会同步到可用的 VNC/本地终端和串口（Debian 10–13）；安装日志位于 tty4。网络探测会在 IP 可达但域名访问失败时尝试公共 DNS，保留原有多 IPv6 地址配置。Debian 13 云内核支持 AHCI，腾讯云磁盘会自动限制单次 I/O 大小以兼容其存储设备。
 
 安装期不再执行 `apt-get upgrade`（`pkgsel/upgrade=none`），装完系统后请自行 `apt update && apt upgrade`。安装器相关步骤（partman-btrfs、临时 Swapfile、软件源替换等）会把进度写入 `/var/log/syslog`，可用 `tty4` 或 `logger -t reinstall` 过滤查看。

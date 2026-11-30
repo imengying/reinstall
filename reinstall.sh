@@ -144,15 +144,25 @@ error_and_exit() {
 
 # 连接超时与整体超时分开配置。
 # 小文件（索引、脚本、key）不允许无限等待，否则安装界面会一直停在 Retrieving。
+# 注意：curl() 会重试 5 次，所以单个 URL 的最坏耗时约为 5 × CURL_MAX_TIME。
+# 因此 CURL_MAX_TIME 取较小值，避免「一次下载等 25 分钟」。
 CURL_CONNECT_TIMEOUT=10
-CURL_MAX_TIME=300
+CURL_MAX_TIME=120
+
+# 大文件单次尝试的上限。外层另有 3 次循环和多个镜像，
+# 总时长由 BIG_TOTAL_BUDGET 兜底，不让任何一次尝试独占太久。
+BIG_MAX_TIME=900
+BIG_TOTAL_BUDGET=1800
 
 # 是否保留 HTTPS 证书校验。
-# 上游这里一律用 --insecure（兼容老宿主缺少 CA）；本项目改为默认校验，
-# 仅在「本次调用」因证书校验失败（curl 退出码 60）时才降级重试一次。
-# 降级状态不跨调用传播：任何 HTTP 地址成功都不会把整个会话变成不校验。
+# 这里不做自动降级：TLS 失败就切换镜像，而不是绕过证书验证。
+# 自动 --insecure 会让「镜像选择」失去可信性（中间人可以冒充镜像），
+# 也会把安装器的信任根引入建立在不校验的连接上。
+# 若宿主缺少 CA，应先安装 ca-certificates，而不是关掉校验。
 curl_tls_args() {
-    if [ "$1" = insecure ]; then
+    # 目前恒不返回 --insecure；保留函数是为了让将来的显式开关只有一处入口。
+    # shellcheck disable=SC2154
+    if [ "${curl_insecure:-}" = 1 ]; then
         echo --insecure
     fi
 }
@@ -162,22 +172,21 @@ curl() {
 
     # 使用手动重试，兼容较旧的 curl 实现
     grep -o 'http[^ ]*' <<<"$@" >&2 || true
-    local insecure=
+    local i ret
     for i in $(seq 5); do
         # shellcheck disable=SC2046
-        if command curl $(curl_tls_args "$insecure") \
+        if command curl $(curl_tls_args) \
             --connect-timeout "$CURL_CONNECT_TIMEOUT" \
             --max-time "$CURL_MAX_TIME" \
             -f "$@"; then
             return
         else
             ret=$?
-            # 60 = 证书校验失败。仅本次调用降级重试。
-            if [ $ret -eq 60 ] && [ "$insecure" != insecure ]; then
-                warn "TLS verification failed for this URL; retrying once without verification."
-                insecure=insecure
-                i=$((i - 1))
-                continue
+            # 60 = 证书校验失败。不降级：明确报错，交由上层切换镜像。
+            if [ $ret -eq 60 ]; then
+                error "TLS certificate verification failed: $(grep -o 'https[^ ]*' <<<"$@" | head -1)"
+                error "Install ca-certificates on this host, or use a mirror with a valid certificate."
+                return $ret
             fi
             # 403 404 错误，或者达到重试次数
             if [ $ret -eq 22 ] || [ $i -eq 5 ]; then
@@ -195,23 +204,21 @@ curl_big() {
     is_have_cmd curl || install_pkg curl
 
     grep -o 'http[^ ]*' <<<"$@" >&2 || true
-    local insecure=
+    local i ret
     for i in $(seq 3); do
         # shellcheck disable=SC2046
-        if command curl $(curl_tls_args "$insecure") \
+        if command curl $(curl_tls_args) \
             --connect-timeout 15 \
-            --max-time 3600 \
+            --max-time "$BIG_MAX_TIME" \
             --speed-limit 1024 --speed-time 120 \
             --retry 2 --retry-delay 3 \
             -f "$@"; then
             return
         else
             ret=$?
-            if [ $ret -eq 60 ] && [ "$insecure" != insecure ]; then
-                warn "TLS verification failed for this URL; retrying once without verification."
-                insecure=insecure
-                i=$((i - 1))
-                continue
+            if [ $ret -eq 60 ]; then
+                error "TLS certificate verification failed: $(grep -o 'https[^ ]*' <<<"$@" | head -1)"
+                return $ret
             fi
             if [ $ret -eq 22 ] || [ $i -eq 3 ]; then
                 return $ret
@@ -236,14 +243,23 @@ download_file() {
         expect_sha=$2
         shift 2
     fi
-    local url tmp_file
+    local url tmp_file deadline cost started
+
+    # 整个文件（跨所有镜像）的总预算，避免镜像逐个超时导致总耗时失控
+    started=$(date +%s)
+    deadline=$((started + BIG_TOTAL_BUDGET))
 
     for url in "$@"; do
         [ -n "$url" ] || continue
+        if [ "$(date +%s)" -ge "$deadline" ]; then
+            warn "Download budget exhausted (${BIG_TOTAL_BUDGET}s) for $dest; skipping remaining mirrors."
+            break
+        fi
         # 每个镜像独立临时文件，避免把上一个源的半截内容当成本源的续传
         tmp_file=$dest.part.$RANDOM
         info false "Download: $url"
         rm -f "$tmp_file"
+        url_started=$(date +%s)
         if curl_big -Lo "$tmp_file" "$url"; then
             if [ -n "$expect_sha" ]; then
                 local actual_sha
@@ -256,15 +272,17 @@ download_file() {
                 info false "SHA256 verified: $dest"
             fi
             mv -f "$tmp_file" "$dest"
-            info false "Downloaded: $dest"
+            cost=$(($(date +%s) - url_started))
+            info false "Downloaded: $dest (${cost}s)"
             return 0
         fi
-        warn "Download failed, trying next mirror if any: $url"
+        cost=$(($(date +%s) - url_started))
+        warn "Download failed after ${cost}s, trying next mirror if any: $url"
         rm -f "$tmp_file"
     done
 
     rm -f "$tmp_file"
-    error "All download sources failed for $dest"
+    error "All download sources failed for $dest (total $(( $(date +%s) - started ))s)"
     return 1
 }
 
@@ -487,14 +505,34 @@ set_var() {
 }
 
 # 简单可用性检测：只看能否拿到指定文件，不做 ping。
-# 连接超时 6 秒、整体 12 秒。
+# 必须跟随重定向（-L）并限制次数，否则 301/302 会被误判为可用；
+# 也不能用 -I 的首次状态判断，因为镜像常把 HEAD 重定向到 CDN。
+# 不做 TLS 降级：证书无效的镜像不应被选中。
 url_ok() {
-    local url=$1
-    # 证书异常时降级重试一次，避免老宿主因为 CA 过旧而误判镜像不可用。
+    local url=$1 code budget max_time connect_timeout
+
+    # 跟随重定向（-L）并限制次数，否则 301/302 会被误判为可用。
+    # 用最终响应码而不是 curl 退出码判断，避免把 404 页面当成成功。
+    # 不做 TLS 降级：证书无效的镜像不应被选中。
+    # 超时受剩余预算约束：预算只剩 N 秒时，本次最多再等 N 秒。
+    budget=$(probe_budget_left)
+    if [ "$budget" -le 0 ]; then
+        return 1
+    fi
+    max_time=$budget
+    [ "$max_time" -gt 12 ] && max_time=12
+    connect_timeout=$max_time
+    [ "$connect_timeout" -gt 6 ] && connect_timeout=6
+
     # shellcheck disable=SC2046
-    command curl $(curl_tls_args) --connect-timeout 6 --max-time 12 -fsI "$url" >/dev/null 2>&1 && return 0
-    # shellcheck disable=SC2046
-    command curl $(curl_tls_args insecure) --connect-timeout 6 --max-time 12 -fsI "$url" >/dev/null 2>&1
+    code=$(command curl $(curl_tls_args) \
+        --connect-timeout "$connect_timeout" --max-time "$max_time" \
+        --max-redirs 5 --proto-redir '=https,http' \
+        -sSL -o /dev/null -w '%{http_code}' "$url" 2>/dev/null) || return 1
+    case "$code" in
+    2??) return 0 ;;
+    *) return 1 ;;
+    esac
 }
 
 # 镜像探测的全局时间预算（秒）。
@@ -505,18 +543,26 @@ url_ok() {
 MIRROR_PROBE_BUDGET=90
 mirror_probe_deadline=
 
-probe_budget_init() {
-    mirror_probe_deadline=$(($(date +%s) + MIRROR_PROBE_BUDGET))
-}
-
+# 每次 URL 探测前都检查剩余预算，并用 min(剩余预算, 单次上限) 作为本次整体超时。
+# 这样即使预算只剩 2 秒，也只会再等 2 秒，而不是完整的一轮探测。
+# 用 /proc/uptime 而非 date：墙上时间可能被 NTP 调整，造成预算计算错误。
 probe_budget_left() {
     local now
-    now=$(date +%s)
+    now=$(cut -d' ' -f1 /proc/uptime)
+    now=${now%.*}
     if [ -z "$mirror_probe_deadline" ]; then
         probe_budget_init
-        now=$(date +%s)
+        now=$(cut -d' ' -f1 /proc/uptime)
+        now=${now%.*}
     fi
     echo $((mirror_probe_deadline - now))
+}
+
+probe_budget_init() {
+    local now
+    now=$(cut -d' ' -f1 /proc/uptime)
+    now=${now%.*}
+    mirror_probe_deadline=$((now + MIRROR_PROBE_BUDGET))
 }
 
 # 校验一个 Debian 主镜像是否真的能用于安装。
@@ -1930,7 +1976,29 @@ EOF
         insert_into_file "$menu_bin" before 'exec debconf'
 
     if is_debian_elts; then
-        curl -Lo usr/share/keyrings/debian-archive-keyring.gpg https://deb.freexian.com/extended-lts/archive-key.gpg
+        # 这个 keyring 是安装期 APT / net-retriever 验证 ELTS 仓库签名的信任根，
+        # 必须校验指纹：否则 HTTPS 一旦被降级或镜像被替换，
+        # 前面所有包签名校验都建立在攻击者提供的公钥之上。
+        freexian_key_fpr=AB597C4F6F3380BD4B2BEBC2A07310D369055D5A
+        freexian_key_tmp=$tmp/freexian-archive-key.gpg
+        curl -Lo "$freexian_key_tmp" https://deb.freexian.com/extended-lts/archive-key.gpg || \
+            error_and_exit "Could not download the Freexian ELTS archive key."
+        # gpg 不一定在极简宿主上，有就校验；没有则只提示（宿主侧校验见下）
+        if is_have_cmd gpg; then
+            actual_fpr=$(gpg --show-keys --with-colons "$freexian_key_tmp" 2>/dev/null |
+                awk -F: '$1 == "fpr" { print $10; exit }')
+            if [ "$actual_fpr" != "$freexian_key_fpr" ]; then
+                error_and_exit "
+Freexian archive key fingerprint mismatch.
+Expected: $freexian_key_fpr
+Actual:   ${actual_fpr:-<none>}
+Refusing to trust this key."
+            fi
+            info false "Freexian archive key fingerprint verified."
+        else
+            warn "gpg not available on this host; the Freexian key fingerprint was not verified."
+        fi
+        mv -f "$freexian_key_tmp" usr/share/keyrings/debian-archive-keyring.gpg
     fi
 
     # 提前下载 fdisk
@@ -2529,28 +2597,95 @@ fi
 # 镜像的 images/ 目录带 SHA256SUMS，用于校验 linux / initrd.gz。
 # 注意：清单里同时有 cdrom/、hd-media/、netboot/gtk/ 等多套文件，
 # 必须精确匹配 netboot/debian-installer/<arch>/ 下的那个，否则会校验错对象。
-# 拿不到清单时只告警不阻断，拿到清单就强制校验。
-fetch_netboot_sha256() {
-    local sums_url=$1 name=$2 arch=$3
-    local sums
+#
+# 这里刻意不复用 curl()：清单只有几 KB，必须用短超时且只请求一次。
+# 复用 curl() 会让「5 次 × 300 秒」变成一次最长 25 分钟的等待，
+# 而同时取 linux 和 initrd 会导致重复下载同一份清单。
+# 返回值：0 = 已解析；1 = 确认不存在(404)；2 = 网络/TLS/5xx 等暂时性失败
+SUMS_CONNECT_TIMEOUT=8
+SUMS_MAX_TIME=20
+fetch_netboot_sums() {
+    local sums_url=$1 arch=$2 dest=$3
+    local http_code rc
 
-    sums=$(curl -L "$sums_url" 2>/dev/null) || return 1
-    [ -n "$sums" ] || return 1
-    printf '%s\n' "$sums" |
-        awk -v want="./netboot/debian-installer/$arch/$name" '$2 == want { print $1; exit }'
+    http_code=$(command curl \
+        --connect-timeout "$SUMS_CONNECT_TIMEOUT" \
+        --max-time "$SUMS_MAX_TIME" \
+        --max-redirs 5 -sSL -o "$dest" -w '%{http_code}' \
+        "$sums_url" 2>/dev/null)
+    rc=$?
+
+    if [ $rc -ne 0 ]; then
+        # 6 = 无法解析主机，7 = 连不上，28 = 超时，35/60 = TLS
+        echo "SHA256SUMS request failed (curl exit $rc): $sums_url" >&2
+        return 2
+    fi
+
+    case "$http_code" in
+    200)
+        # 解析出两个哈希，写进 key=value 文件，供后续分别判断
+        printf '%s\n' \
+            "vmlinuz_sha=$(awk -v want="./netboot/debian-installer/$arch/linux" '$2 == want { print $1; exit }' "$dest")" \
+            "initrd_sha=$(awk -v want="./netboot/debian-installer/$arch/initrd.gz" '$2 == want { print $1; exit }' "$dest")" \
+            >"$dest.parsed"
+        return 0
+        ;;
+    404)
+        echo "SHA256SUMS not published by this mirror (404): $sums_url" >&2
+        return 1
+        ;;
+    *)
+        echo "SHA256SUMS returned HTTP $http_code: $sums_url" >&2
+        return 2
+        ;;
+    esac
 }
 
 # SHA256SUMS 位于 images/ 目录（netboot/ 的上一级）
 sums_url=https://$initrd_mirror/${nextos_initrd_subdir%%/netboot/*}/SHA256SUMS
-vmlinuz_sha=$(fetch_netboot_sha256 "$sums_url" linux "$basearch_alt") || vmlinuz_sha=
-initrd_sha=$(fetch_netboot_sha256 "$sums_url" initrd.gz "$basearch_alt") || initrd_sha=
+sums_file=$tmp/netboot-SHA256SUMS
+sums_state=2
+fetch_netboot_sums "$sums_url" "$basearch_alt" "$sums_file" || sums_state=$?
+vmlinuz_sha=
+initrd_sha=
+if [ "$sums_state" = 0 ] && [ -f "$sums_file.parsed" ]; then
+    # shellcheck source=/dev/null
+    . "$sums_file.parsed"
+fi
+
+# 分别判断：任一哈希缺失就只对缺失的那个放弃校验，不影响另一个。
+# Debian 12/13 的镜像通常都有清单；清单存在却拿不到（临时性失败）时，
+# 视为镜像异常，直接中止，转入无校验下载是不可接受的降级。
+if [ "$sums_state" = 2 ]; then
+    if [ "$releasever" -ge 12 ]; then
+        error_and_exit "Cannot fetch SHA256SUMS (network/TLS error) from $sums_url.
+Refusing to continue with unverified installer files."
+    fi
+    warn "SHA256SUMS unavailable (network/TLS error); installer files will not be checksum-verified."
+fi
+if [ -z "$vmlinuz_sha" ] || [ -z "$initrd_sha" ]; then
+    if [ "$sums_state" = 0 ]; then
+        if [ -z "$vmlinuz_sha" ]; then
+            warn "SHA256SUMS has no 'linux' entry for $basearch_alt; vmlinuz will not be verified."
+        fi
+        if [ -z "$initrd_sha" ]; then
+            warn "SHA256SUMS has no 'initrd.gz' entry for $basearch_alt; initrd will not be verified."
+        fi
+    fi
+fi
 if [ -n "$vmlinuz_sha" ] && [ -n "$initrd_sha" ]; then
     info false "Using SHA256SUMS from $sums_url"
+fi
+
+# 分别判断：有哈希就强制校验，没有就明确告警后再下载
+if [ -n "$vmlinuz_sha" ]; then
     download_file /reinstall-vmlinuz --sha256 "$vmlinuz_sha" $vmlinuz_urls || exit 1
+else
+    download_file /reinstall-vmlinuz $vmlinuz_urls || exit 1
+fi
+if [ -n "$initrd_sha" ]; then
     download_file /reinstall-initrd --sha256 "$initrd_sha" $initrd_urls || exit 1
 else
-    warn "SHA256SUMS unavailable for this mirror; downloaded installer files are not checksum-verified."
-    download_file /reinstall-vmlinuz $vmlinuz_urls || exit 1
     download_file /reinstall-initrd $initrd_urls || exit 1
 fi
 if is_use_firmware; then

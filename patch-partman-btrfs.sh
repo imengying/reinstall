@@ -2,19 +2,20 @@
 # 把 partman-btrfs 的根子卷从 @rootfs 改为 @
 #
 # 为什么需要：本项目要求根子卷叫 @（与常见的 Btrfs 布局一致），
-# 而 Debian 官方 partman-btrfs 会创建并挂载 @rootfs。
+# 而 Debian 11+ 的官方 partman-btrfs 会创建并挂载 @rootfs。
 # mount.d 和 fstab.d 必须同时改，否则会出现「挂载用 @rootfs、fstab 写 @」
 # 这类不一致布局。
 #
 # 退出码：
-#   0  已打补丁（本次修改成功，或本来就是 @）
-#   1  补丁失败或只改了一半：必须中止安装，避免产生错误子卷布局
-#   2  partman-btrfs 尚未安装（找不到脚本），调用方决定是否可跳过
+#   0  补丁生效（或该版本本来就不使用子卷），且布局可以确认
+#   1  任何无法确认的情况：文件缺失、替换失败、解析不到 subvol、两边不一致
+# 本项目 Btrfs 是默认文件系统，所以这里 fail-closed：
+# 调用方必须把非 0 一律视为失败并中止安装。
 
 partman_root=${PARTMAN_ROOT:-}
 
 # 不同 Debian 版本的文件名不一致：
-#   mount.d/70btrfs（当前版本 6x）与 mount.d/btrfs（早期）
+#   mount.d/70btrfs（当前版本）与 mount.d/btrfs（更早）
 # fstab.d/btrfs 一直没变。
 mount_script=
 for f in "$partman_root/lib/partman/mount.d/70btrfs" \
@@ -26,10 +27,13 @@ for f in "$partman_root/lib/partman/mount.d/70btrfs" \
 done
 fstab_script=$partman_root/lib/partman/fstab.d/btrfs
 
-# 两个文件都不存在，说明 partman-btrfs 还没装进来
+# 两个文件都不存在，说明 partman-btrfs 没有装进来。
+# 调用方在此之前已经 anna-install partman-btrfs 并检查了结果，
+# 走到这里说明安装器状态异常，按失败处理。
 if [ -z "$mount_script" ] && [ ! -f "$fstab_script" ]; then
-    echo 'partman-btrfs is not installed yet; btrfs subvolume patch skipped.' >&2
-    exit 2
+    echo 'partman-btrfs scripts not found; cannot apply the @ subvolume patch.' >&2
+    echo 'Refusing to continue: btrfs partitioning would use an unexpected layout.' >&2
+    exit 1
 fi
 
 patch_file() {
@@ -74,10 +78,15 @@ if [ "$failed" = 1 ]; then
     exit 1
 fi
 
-# 一致性校验：mount.d 决定实际挂载的子卷，fstab.d 决定开机挂载参数。
-# 只要两者对根挂载的子卷说法不一致，就会产生挂载点与 fstab 不匹配的系统。
-#   - mount.d 用了 @  -> fstab 必须也写 subvol=@（或 @rootfs）
-#   - 两边的 subvol 名字必须相同
+# ---- 布局校验（fail-closed） ----
+# 要区分两种「没有子卷」的情形：
+#   1. 脚本里根本没有 subvol 语法 -> Debian 9/10 的布局，
+#      partman-btrfs 35/49 直接把 btrfs 根挂到 /target/，不建子卷。
+#      这是合法状态，允许继续。
+#   2. 脚本里有 subvol 语法却解析不出名字 -> 上游改了写法，
+#      我们无法确认布局，必须失败，不能当成「默认布局」放行。
+# 其余情况要求 mount.d 与 fstab.d 都明确是 subvol=@。
+
 root_subvol() {
     file=$1
     [ -n "$file" ] && [ -f "$file" ] || return 0
@@ -87,18 +96,33 @@ root_subvol() {
         grep -v '^$' | head -1
 }
 
+mentions_subvol() {
+    file=$1
+    [ -n "$file" ] && [ -f "$file" ] && grep -q 'subvol' "$file"
+}
+
 mount_subvol=$(root_subvol "$mount_script")
 fstab_subvol=$(root_subvol "$fstab_script")
 
-if [ -z "$mount_subvol" ] && [ -z "$fstab_subvol" ]; then
-    echo 'partman-btrfs subvolume layout is consistent (default layout).' >&2
+if ! mentions_subvol "$mount_script" && ! mentions_subvol "$fstab_script"; then
+    echo 'partman-btrfs has no subvolume support (Debian 9/10 layout); nothing to patch.' >&2
     exit 0
 fi
 
-if [ "$mount_subvol" != "$fstab_subvol" ]; then
-    echo "Inconsistent partman-btrfs state: mount.d uses subvol='$mount_subvol' but fstab.d uses subvol='$fstab_subvol'." >&2
+if [ -z "$mount_subvol" ]; then
+    echo "Could not parse a subvol= option from: $mount_script" >&2
+    echo 'Refusing to continue: the subvolume layout cannot be confirmed.' >&2
+    exit 1
+fi
+if [ -z "$fstab_subvol" ]; then
+    echo "Could not parse a subvol= option from: $fstab_script" >&2
+    echo 'Refusing to continue: the subvolume layout cannot be confirmed.' >&2
+    exit 1
+fi
+if [ "$mount_subvol" != "@" ] || [ "$fstab_subvol" != "@" ]; then
+    echo "Unexpected subvolume layout: mount.d='$mount_subvol' fstab.d='$fstab_subvol' (expected '@' in both)." >&2
     exit 1
 fi
 
-echo "partman-btrfs subvolume layout is consistent (subvol=$mount_subvol)." >&2
+echo 'partman-btrfs subvolume layout is consistent (subvol=@).' >&2
 exit 0
