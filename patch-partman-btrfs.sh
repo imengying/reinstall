@@ -46,25 +46,39 @@ patch_file() {
         return 0
     fi
 
-    before=$(cksum <"$file")
-    sed -i \
+    # 先备份再改。
+    # 不能用 cksum 判断「文件是否变化」：Debian Installer 的 initrd 里没有 cksum
+    # （实测 bookworm/trixie 均缺失），会得到空值而被误判成「未变化」。
+    # 这里只用 cmp（initrd 里有）+ cp，不依赖任何哈希工具。
+    backup=$file.reinstall-bak
+    cp -f "$file" "$backup" || return 1
+
+    if ! sed -i \
         -e 's#/@rootfs#/@#g' \
         -e 's#subvol=@rootfs#subvol=@#g' \
-        "$file" || return 1
+        "$file"; then
+        echo "failed to patch (sed error): $file" >&2
+        cp -f "$backup" "$file"
+        rm -f "$backup"
+        return 1
+    fi
 
     # 校验：修改后不应再有 @rootfs
     if grep -q '@rootfs' "$file"; then
         echo "failed to patch (pattern not fully replaced): $file" >&2
+        cp -f "$backup" "$file"
+        rm -f "$backup"
         return 1
     fi
 
     # 校验：文件必须真的发生了变化
-    after=$(cksum <"$file")
-    if [ "$before" = "$after" ]; then
+    if cmp -s "$backup" "$file"; then
         echo "failed to patch (file unchanged): $file" >&2
+        rm -f "$backup"
         return 1
     fi
 
+    rm -f "$backup"
     echo "patched: $file" >&2
     return 0
 }
