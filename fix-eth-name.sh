@@ -1,12 +1,11 @@
-#!/usr/bin/env bash
-# shellcheck shell=bash
-# shellcheck disable=SC3001
+#!/bin/sh
+# shellcheck shell=dash
 
-set -eE
+set -e
 
 # 本脚本在首次进入新系统后运行
 # 将 trans 阶段生成的网络配置中的网卡名(eth0) 改为正确的网卡名
-# 也适用于安装时和安装后内核网卡命名不一致的情况
+# 适用于 Alpine / Debian 安装期内核与目标系统内核网卡命名不一致的情况
 # https://bugs.debian.org/cgi-bin/bugreport.cgi?bug=928923
 
 # 首次启动时网卡名可能会被 udev/systemd 反复修改几次，需等待名称稳定。
@@ -104,8 +103,9 @@ fix_ifupdown() {
     ethx=
     while IFS= read -r line; do
         del_this_line=false
-        if [[ "$line" = "# mac "* ]]; then
-            mac=$(echo "$line" | awk '{print $NF}')
+        case "$line" in
+        "# mac "*)
+            mac=$(printf '%s\n' "$line" | awk '{print $NF}')
             matches=$(get_ethx_by_mac "$mac") || true
             match_count=$(printf '%s\n' "$matches" | awk 'NF { count++ } END { print count+0 }')
             if [ "$match_count" -ne 1 ]; then
@@ -115,17 +115,23 @@ fix_ifupdown() {
             fi
             ethx=$(printf '%s\n' "$matches" | awk 'NF { print; exit }')
             del_this_line=true
-        elif [[ "$line" = "iface e"* ]] ||
-            [[ "$line" = "auto e"* ]] ||
-            [[ "$line" = "allow-hotplug e"* ]]; then
+            ;;
+        "iface e"* | "auto e"* | "allow-hotplug e"*)
             if [ -n "$ethx" ]; then
                 line=$(printf '%s\n' "$line" | awk -v ethx="$ethx" '{$2=ethx; print}')
             fi
-        elif [[ "$line" = *" dev e"* ]]; then
+            ;;
+        *" dev e"*)
             if [ -n "$ethx" ]; then
-                line=$(printf '%s\n' "$line" | awk -v ethx="$ethx" '{$NF=ethx; print}')
+                line=$(printf '%s\n' "$line" | sed -E "s/[^[:space:]]+$/$ethx/")
             fi
-        fi
+            ;;
+        *"/proc/sys/net/ipv6/conf/"*)
+            if [ -n "$ethx" ]; then
+                line=$(printf '%s\n' "$line" | sed -E "s|/proc/sys/net/ipv6/conf/[^/]+/|/proc/sys/net/ipv6/conf/$ethx/|")
+            fi
+            ;;
+        esac
         if ! $del_this_line; then
             printf '%s\n' "$line" >>"$tmp_file"
         fi

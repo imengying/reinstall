@@ -9,7 +9,7 @@ Before=network.target
 Type=oneshot
 StandardOutput=journal+console
 StandardError=journal+console
-ExecStart=/usr/bin/env bash /fix-eth-name.sh
+ExecStart=/bin/sh /fix-eth-name.sh
 ExecStart=/usr/bin/env sh -c 'rm -f /fix-eth-name.sh /etc/systemd/system/fix-eth-name.service /etc/systemd/system/multi-user.target.wants/fix-eth-name.service'
 
 [Install]

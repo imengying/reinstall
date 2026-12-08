@@ -1,6 +1,6 @@
 #!/bin/ash
 # shellcheck shell=dash
-# 安装期 initrd 网络探测与回填脚本
+# Alpine / Debian 共用的安装期 initrd 网络探测与回填脚本
 
 # accept_ra 接收 RA + 自动配置网关
 # autoconf  自动配置地址，依赖 accept_ra
@@ -33,6 +33,17 @@ else
     ipv6_dns1='2606:4700:4700::1111'
     ipv6_dns2='2001:4860:4860::8888' # 不开放 80
 fi
+
+log() {
+    local log_with_uptime
+    log_with_uptime="[$(printf '%6s' "$(cut -d ' ' -f1 /proc/uptime)")] $*"
+    echo "$log_with_uptime" >&2
+
+    if [ -n "$ethx" ]; then
+        mkdir -p "/dev/netconf/$ethx"
+        echo "$log_with_uptime" >>"/dev/netconf/$ethx/logs"
+    fi
+}
 
 # 找到主网卡
 # debian 11 initrd 没有 xargs awk
@@ -207,17 +218,61 @@ test_by_wget() {
 
 test_by_nc() {
     local src=$1 dst=$2
+    local domain_colon_port host port type res ret
 
-    # 完整检测需解析域名并限定源地址；Debian initrd 使用 GNU wget。
-    case "$dst" in
-    http://* | https://*) test_by_wget "$src" "$dst"; return ;;
-    esac
+    if echo "$dst" | grep -Eiq '^https?://'; then
+        # 取出 domain 或者 domain:port
+        domain_colon_port=$(echo "$dst" | cut -d/ -f3)
+        if echo "$domain_colon_port" | grep -Eq ':[0-9]+'; then
+            host=$(echo "$domain_colon_port" | cut -d: -f1)
+            port=$(echo "$domain_colon_port" | cut -d: -f2)
+        else
+            host=$domain_colon_port
+            if echo "$dst" | grep -iq '^http://'; then
+                port=80
+            else
+                port=443
+            fi
+        fi
 
-    # tcp 443 通了就算成功
-    nc -z -v \
-        -w "$TEST_TIMEOUT" \
-        -s "$src" \
-        "$dst" 443
+        # Alpine initramfs 的 BusyBox wget 不支持 --bind-address；
+        # 而 nc 先解析 DNS 再绑定源 IP，可能给 IPv4 源地址配出 IPv6 目标导致失败。
+        # 这里采用上游做法：先用 nslookup 按协议族解析，再在独立的 mount namespace 中
+        # bind-mount /etc/hosts 供 nc 使用。
+        if echo "$src" | grep -Fq ':'; then
+            type=AAAA
+        else
+            type=A
+        fi
+
+        if res=$(nslookup -type="$type" "$host" 2>/dev/null | grep -Ex 'Address: .+' | awk "{print \$2, \"$host\"}" | grep .); then
+            echo "$res" >/tmp/hosts
+        else
+            return 1
+        fi
+    else
+        # 裸 IP 检测 443 (DoH)
+        host=$dst
+        port=443
+    fi
+
+    # tcp 通了就算成功
+    set -- nc -z -v -w "$TEST_TIMEOUT" -s "$src" "$host" "$port"
+    if [ -f /tmp/hosts ]; then
+        if unshare -m sh -c "
+            touch /etc/hosts &&
+            mount --bind /tmp/hosts /etc/hosts &&
+            $*
+            "; then
+            ret=0
+        else
+            ret=1
+        fi
+        rm -f /tmp/hosts
+        return $ret
+    else
+        "$@"
+    fi
 }
 
 is_debian_kali() {
@@ -265,14 +320,14 @@ test_internet() {
         ipv6_dst2=$ipv6_dns2
     fi
     for i in $(seq 5); do
-        echo "Testing Internet Connection ($mode). Test $i... "
+        log "Testing Internet Connection ($mode). Test $i... "
         if is_need_test_ipv4 "$mode" && { current_ipv4_addr="$(get_first_ipv4_addr | remove_netmask)"; test_connect "$current_ipv4_addr" "$ipv4_dst1" >/dev/null 2>&1 || test_connect "$current_ipv4_addr" "$ipv4_dst2" >/dev/null 2>&1; }; then
-            echo "IPv4 has internet."
+            log "IPv4 has internet ($mode)."
             ipv4_has_internet=true
             if [ "$mode" = full ]; then ipv4_has_internet_with_dns=true; fi
         fi
         if is_need_test_ipv6 "$mode" && { current_ipv6_addr="$(get_first_ipv6_addr | remove_netmask)"; test_connect "$current_ipv6_addr" "$ipv6_dst1" >/dev/null 2>&1 || test_connect "$current_ipv6_addr" "$ipv6_dst2" >/dev/null 2>&1; }; then
-            echo "IPv6 has internet."
+            log "IPv6 has internet ($mode)."
             ipv6_has_internet=true
             if [ "$mode" = full ]; then ipv6_has_internet_with_dns=true; fi
         fi
@@ -312,14 +367,14 @@ configure_dns() {
 
     test_internet full
     if $ipv4_has_internet && ! $ipv4_has_internet_with_dns; then
-        echo 'IPv4 works but DNS failed; using static DNS.'
+        log 'IPv4 works but DNS failed; using static DNS.'
         should_add_ipv4_static_dns=true
         flush_ipv4_dns
         add_ipv4_static_dns
         test_internet full
     fi
     if $ipv6_has_internet && ! $ipv6_has_internet_with_dns; then
-        echo 'IPv6 works but DNS failed; using static DNS.'
+        log 'IPv6 works but DNS failed; using static DNS.'
         should_add_ipv6_static_dns=true
         flush_ipv6_dns
         add_ipv6_static_dns

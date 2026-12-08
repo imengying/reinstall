@@ -1,8 +1,8 @@
 ## 📖 项目简介
 
-本项目是 [@bin456789/reinstall](https://github.com/bin456789/reinstall) 的精简重构版本。剔除了多余的发行版支持，专注于打磨 **Debian** 的安装体验。
+本项目是 [@bin456789/reinstall](https://github.com/bin456789/reinstall) 的精简重构版本。剔除了多余的发行版支持，专注于打磨 **Debian** 与 **Alpine Linux** 的安装体验。
 
-**核心目标**：将任意 Linux 系统（VPS/云主机/物理机）一键重装为纯净的 Debian 系统，使用 Btrfs 文件系统，自动开启 Zstd 压缩，实现 **30%-50% 的磁盘空间节省** 和显著的 I/O 性能提升。
+**核心目标**：将任意 Linux 系统（VPS/云主机/物理机，不支持 LXC/OpenVZ 容器）一键重装为纯净的 **Debian** 或 **Alpine Linux** 系统，统一使用 **Btrfs 文件系统**（根子卷 `@`），自动开启 **Zstd 透明压缩**，实现 **30%-50% 的磁盘空间节省** 和显著的 I/O 性能提升。
 
 ## ✨ 核心特性
 
@@ -33,34 +33,45 @@ curl -O https://cdn.jsdelivr.net/gh/imengying/reinstall@main/reinstall.sh || wge
 
 ### 1. 标准安装 (推荐)
 
-最简单的使用方式，自动下载并安装最新版 Debian：
+最简单的使用方式，自动下载并安装最新版 Debian 或 Alpine：
 
 ```bash
+# 安装最新版 Debian (13)
 bash reinstall.sh debian
+
+# 安装最新版 Alpine (3.25)
+bash reinstall.sh alpine
 ```
 
-安装指定版本（支持 9, 10, 11, 12, 13）：
+安装指定版本：
 
 ```bash
+# Debian（支持 9, 10, 11, 12, 13）
 bash reinstall.sh debian 12
+
+# Alpine（支持 3.21, 3.22, 3.23, 3.24, 3.25）
+bash reinstall.sh alpine 3.24
 ```
 
 ### 2. 高级配置
 
-如果您有特定需求，可以使用以下参数：
+如果您有特定需求，可以使用以下参数（Debian 与 Alpine 通用）：
 
 ```bash
 # 指定 SSH 端口 (默认 22)
 bash reinstall.sh debian --ssh-port 2222
+bash reinstall.sh alpine --ssh-port 2222
 
 # 指定主机名
 bash reinstall.sh debian --hostname my-debian
+bash reinstall.sh alpine --hostname my-alpine
 
 # 指定时区
 bash reinstall.sh debian --timezone Asia/Shanghai
 
-# 设置 Zstd 压缩等级 (1-15，默认等级 3，仅支持 Debian 11-13；等级越高越消耗 CPU 和内存)
+# 设置 Zstd 压缩等级 (1-15，默认等级 3；支持 Debian 11-13 及 Alpine 3.21-3.25；等级越高越消耗 CPU 和内存)
 bash reinstall.sh debian --zstd-level 6
+bash reinstall.sh alpine --zstd-level 6
 
 # 启用 BBR (默认不启用)
 bash reinstall.sh debian --bbr
@@ -68,11 +79,13 @@ bash reinstall.sh debian --bbr
 # 使用传统网卡命名 eth0、eth1
 bash reinstall.sh debian --ethx
 
-# 使用普通内核（需要更多内存；内存不超过 256MB 时不可用）
+# 使用普通内核（Debian 安装非云内核，Alpine 安装 linux-lts；内存不超过 256MB 时不可用）
 bash reinstall.sh debian --no-cloud-kernel
+bash reinstall.sh alpine --no-cloud-kernel
 
 # 使用 jsDelivr 下载项目配置和辅助文件
 bash reinstall.sh debian --jsdelivr
+bash reinstall.sh alpine --jsdelivr
 
 # 指定固定密码 (不推荐，建议使用默认随机密码)
 bash reinstall.sh debian --password 'MySecurePassword123!'
@@ -94,10 +107,11 @@ bash reinstall.sh debian --ssh-key "ssh-ed25519 AAAA..."
 | :--- | :--- |
 | **默认用户** | `root` |
 | **默认密码** | 安装结束时在终端**随机生成并显示**，请务必截图或记录！ |
-| **文件系统** | **Btrfs**（Zstd 压缩，默认等级 3；Debian 11–13 可设置 1–15） |
-| **分区方案** | 自动扩容根分区以利用所有空间，**无 Swap 分区**。 |
-| **软件源** | 国内优先南京大学镜像（主源 `debian`、安全源 `debian-security`），探测失败自动回退清华 / 中科大，再失败回退官方源。 |
-| **最低内存** | Debian 9–11：512MB；Debian 12–13：256MB。内存不超过 256MB 时，硬件必须支持云内核，不能使用 `--no-cloud-kernel`。 |
+| **文件系统** | **Btrfs**（根子卷 `@`，Zstd 压缩，默认等级 3；Debian 11–13 与 Alpine 3.21–3.25 可设置 1–15） |
+| **分区方案** | 自动扩容根分区以利用所有空间，**无 Swap 分区**（低内存安装期的临时 swapfile 会在结束前自动清理）。 |
+| **软件源** | 国内优先中科大镜像，探测失败自动回退清华 / 南京大学，再失败回退官方源（`deb.debian.org` / `dl-cdn.alpinelinux.org`）。 |
+| **最低内存** | Debian 9–11：512MB；Debian 12–13：256MB；Alpine 3.21–3.25：256MB。内存不超过 256MB 时不能使用 `--no-cloud-kernel`。 |
+| **引导方式** | 统一使用 **GRUB**（支持 BIOS / UEFI 及 `--removable` 回退），装完后支持再次用本脚本重装。 |
 | **目标磁盘** | `/`、独立 `/boot` 和 EFI 分区必须位于同一块物理磁盘，否则脚本会停止。 |
 
 Debian 9–11 使用 Freexian ELTS 安装源；Debian 11 的官方 LTS 已于 2026 年 8 月结束。默认仍安装最新的 Debian 13。
@@ -168,6 +182,29 @@ ss -lntp | grep -E ':22|sshd'
 timedatectl status
 ```
 
+#### Alpine 安装后验收
+
+```bash
+# 1. 版本与软件源
+cat /etc/alpine-release
+cat /etc/apk/repositories
+apk update
+
+# 2. Btrfs 子卷布局与 Zstd 挂载参数
+btrfs subvolume list /
+grep ' / ' /proc/mounts
+grep -E '\s/\s' /etc/fstab
+
+# 3. 确认无残留临时 swapfile
+swapon --show
+ls -l /swapfile 2>/dev/null || echo "no leftover swapfile (OK)"
+
+# 4. SSH、网络与 initramfs/GRUB 配置
+rc-service sshd status
+grep '^features=' /etc/mkinitfs/mkinitfs.conf
+grep 'rootflags=subvol=@' /boot/grub/grub.cfg
+```
+
 ## ⚙️ 前置依赖
 
 脚本会自动检查环境，但在极简系统上可能需要手动安装基础工具：
@@ -196,21 +233,6 @@ apk add curl grep openssl bash
 - ✅ 脚本正常完成：清理 `/reinstall-tmp/`，保留安装文件
 - ✅ 脚本异常退出：清理所有临时文件
 - ✅ 用户中断（Ctrl+C）：清理所有临时文件
-
-## LXC 虚拟机
-
-专门为LXC设计的Alpine重装脚本
-
-GitHub Raw：
-
-```bash
-curl -so alpine.sh https://raw.githubusercontent.com/imengying/reinstall/main/alpine.sh && chmod u+x alpine.sh && ./alpine.sh
-```
-jsDelivr：
-
-```bash
-curl -so alpine.sh https://cdn.jsdelivr.net/gh/imengying/reinstall/main/alpine.sh && chmod u+x alpine.sh && ./alpine.sh
-```
 
 ## 📜 许可证
 

@@ -8,7 +8,7 @@ set -e
 
 # 用于判断 reinstall.sh 和 trans.sh 是否兼容
 # shellcheck disable=SC2034
-SCRIPT_VERSION=4BACD833-A585-23BA-6CBB-9AA4E08E0004
+SCRIPT_VERSION=4BACD833-A585-23BA-6CBB-9AA4E08E0005
 
 TRUE=0
 FALSE=1
@@ -251,10 +251,12 @@ create_ifupdown_config() {
 
     rm -f $conf_file
 
-    cat <<EOF >>$conf_file
+    if [ "$distro" != alpine ]; then
+        cat <<EOF >>$conf_file
 source /etc/network/interfaces.d/*
 
 EOF
+    fi
 
     # 生成 lo配置
     cat <<EOF >>$conf_file
@@ -285,8 +287,10 @@ EOF
         } >>$conf_file
 
         # ipv4
+        has_ipv4_iface=false
         if is_dhcpv4; then
             echo "iface $ethx inet dhcp" >>$conf_file
+            has_ipv4_iface=true
 
         elif is_staticv4; then
             get_netconf_to ipv4_addr
@@ -296,6 +300,7 @@ iface $ethx inet static
     address $ipv4_addr
     gateway $ipv4_gateway
 EOF
+            has_ipv4_iface=true
         fi
         # DHCP 下发的 DNS 不可用时也必须保存回退 DNS。
         if should_add_ipv4_static_dns; then
@@ -317,7 +322,7 @@ EOF
             # inet/inet6 都配置成 dhcp 时，重启后 dhcpv4 会丢失
             # 手动 systemctl restart networking 后正常
             # 删除 dhcpcd-base 安装 isc-dhcp-client（类似 debian 12 升级到 13），轮到 dhcpv6 丢失
-            if [ -n "$releasever" ] && [ "$releasever" -ge 13 ]; then
+            if [ "$distro" = debian ] && [ -n "$releasever" ] && [ "$releasever" -ge 13 ]; then
                 echo "iface $ethx inet6 auto" >>$conf_file
             else
                 echo "iface $ethx inet6 dhcp" >>$conf_file
@@ -337,7 +342,7 @@ EOF
             # ipv4 支持静态 onlink 网关
             # ipv6 不支持静态 onlink 网关，需使用 post-up 添加，未测试动态
             # ipv6 也不支持直接 ip route add default via xxx onlink
-            if [ -n "$releasever" ] && [ "$releasever" -le 9 ]; then
+            if [ "$distro" = debian ] && [ -n "$releasever" ] && [ "$releasever" -le 9 ]; then
                 # debian 添加 gateway 失败时不会执行 post-up
                 # 因此 gateway post-up 只能二选一
 
@@ -359,9 +364,17 @@ EOF
             fi
         fi
 
-        # accept_ra/autoconf 必须属于 IPv6 iface，不能挂到 IPv4 或 auto 行后。
-        if ! $has_ipv6_iface && { should_disable_accept_ra || should_disable_autoconf; }; then
-            echo "iface $ethx inet6 manual" >>$conf_file
+        # accept_ra/autoconf 必须属于有效的 iface stanza。
+        # Alpine 使用 pre-up 写 /proc/sys，在已有 IPv4 stanza 时直接附着；
+        # 仅当 v4/v6 均无 stanza 时再补 manual。Debian 则要求挂在 IPv6 stanza 下。
+        if should_disable_accept_ra || should_disable_autoconf; then
+            if [ "$distro" = alpine ]; then
+                if ! $has_ipv4_iface && ! $has_ipv6_iface; then
+                    echo "iface $ethx inet6 manual" >>$conf_file
+                fi
+            elif ! $has_ipv6_iface; then
+                echo "iface $ethx inet6 manual" >>$conf_file
+            fi
         fi
 
         # dns
@@ -376,16 +389,28 @@ EOF
 
         # 禁用 ra
         if should_disable_accept_ra; then
-            cat <<EOF >>$conf_file
+            if [ "$distro" = alpine ]; then
+                cat <<EOF >>$conf_file
+    pre-up echo 0 >/proc/sys/net/ipv6/conf/$ethx/accept_ra
+EOF
+            else
+                cat <<EOF >>$conf_file
     accept_ra 0
 EOF
+            fi
         fi
 
         # 禁用 autoconf
         if should_disable_autoconf; then
-            cat <<EOF >>$conf_file
+            if [ "$distro" = alpine ]; then
+                cat <<EOF >>$conf_file
+    pre-up echo 0 >/proc/sys/net/ipv6/conf/$ethx/autoconf
+EOF
+            else
+                cat <<EOF >>$conf_file
     autoconf 0
 EOF
+            fi
         fi
     done
 }
@@ -397,7 +422,11 @@ create_dns_config() {
     : >"$config_dir/dhclient-dns.conf"
     : >"$config_dir/dhcpcd-dns.conf"
     # 保留搜索域等非 nameserver 配置，并合并各网卡检测后的 DNS。
-    sed '/^nameserver[[:space:]]/d' "$resolver" >"$config_dir/resolv.conf"
+    if [ -f "$resolver" ]; then
+        sed '/^nameserver[[:space:]]/d' "$resolver" >"$config_dir/resolv.conf"
+    else
+        : >"$config_dir/resolv.conf"
+    fi
     for family in 4 6; do
         dns_list=
         fallback=false
@@ -437,6 +466,9 @@ create_dns_config() {
 # 安装期执行入口
 : main
 
+if [ -z "$distro" ]; then
+    distro=$(cat /configs/distro 2>/dev/null || echo debian)
+fi
 if [ -z "$releasever" ] && [ -f /configs/releasever ]; then
     releasever=$(cat /configs/releasever)
 fi

@@ -2,17 +2,17 @@
 # 部分系统未提供 /bin/bash，因此统一走 env bash
 # shellcheck disable=SC2086
 
-# 本仓库是上游 bin456789/reinstall 的 Debian-only 精简版。
-# 目标系统只支持 Debian；其它发行版相关代码仅用于兼容当前宿主系统、
-# 安装运行时依赖，或作为引导组件来源，不表示支持重装为那些系统。
+# 本仓库是上游 bin456789/reinstall 的精简重构版。
+# 目标系统支持 Debian 和 Alpine Linux（均使用 Btrfs + Zstd 透明压缩，根子卷为 @）；
+# 其它发行版相关代码仅用于兼容当前宿主系统、安装运行时依赖，或作为引导组件来源。
 
 set -eE
 github_confhome=https://raw.githubusercontent.com/imengying/reinstall/main
 jsdelivr_confhome=https://cdn.jsdelivr.net/gh/imengying/reinstall@main
 confhome=$github_confhome
 
-# 用于判断 reinstall.sh 和 trans.sh 是否兼容
-SCRIPT_VERSION=4BACD833-A585-23BA-6CBB-9AA4E08E0004
+# 用于判断 reinstall.sh 与 trans.sh / alpine-install.sh 是否兼容
+SCRIPT_VERSION=4BACD833-A585-23BA-6CBB-9AA4E08E0005
 
 # 强制 linux 程序输出英文，防止 grep 不到想要的内容
 # https://www.gnu.org/software/gettext/manual/html_node/The-LANGUAGE-variable.html
@@ -88,6 +88,7 @@ usage_and_exit() {
     # 引号定界符：正文含 $ 和 ` 字样，不能被 shell 展开
     cat <<'EOF'
 Usage: ./reinstall.sh debian [9|10|11|12|13]
+       ./reinstall.sh alpine [3.21|3.22|3.23|3.24|3.25]
 
        Options:        [--password  PASSWORD]
                        [--ssh-key   KEY]
@@ -313,6 +314,7 @@ get_root_reinstall_file_dir() {
 
     # 获取当前系统根目录在 btrfs 中的绝对路径
     if is_os_in_btrfs; then
+        install_pkg btrfs
         # btrfs subvolume show /
         # 输出可能是 / 或 root 或 @/.snapshots/1/snapshot
         dir=$(btrfs subvolume show / | head -1)
@@ -338,7 +340,7 @@ umount_all() {
 }
 
 is_use_firmware() {
-    ! is_virt
+    [ "$nextos_distro" = debian ] && ! is_virt
 }
 
 is_digit() {
@@ -414,6 +416,10 @@ insert_into_file() {
 
     case "$location" in
     before) line_num=$((line_num - 1)) ;;
+    replace)
+        sed -i "${line_num}d" "$file"
+        line_num=$((line_num - 1))
+        ;;
     after) ;;
     *) return 1 ;;
     esac
@@ -528,6 +534,30 @@ url_ok() {
     esac
 }
 
+# 针对较大文件（例如 Alpine netboot 的 modloop/initramfs）使用 HEAD 探测可用性，
+# 避免探测阶段下载几十 MB 数据；跟随重定向并保留 TLS 校验。
+url_head_ok() {
+    local url=$1 code budget max_time connect_timeout
+
+    budget=$(probe_budget_left)
+    if [ "$budget" -le 0 ]; then
+        return 1
+    fi
+    max_time=$budget
+    [ "$max_time" -gt 12 ] && max_time=12
+    connect_timeout=$max_time
+    [ "$connect_timeout" -gt 6 ] && connect_timeout=6
+
+    code=$(command curl \
+        --connect-timeout "$connect_timeout" --max-time "$max_time" \
+        --max-redirs 5 --proto-redir '=https,http' \
+        -I -sSL -o /dev/null -w '%{http_code}' "$url" 2>/dev/null) || return 1
+    case "$code" in
+    2??) return 0 ;;
+    *) return 1 ;;
+    esac
+}
+
 # 镜像探测的全局时间预算（秒）。
 # 不设预算时，4 个主源候选 × 3 个探测点 × 12s + 4 个安全源候选 × 2 × 12s
 # 最坏要等 240 秒，用户会以为安装卡死。这里限制总耗时：
@@ -611,6 +641,39 @@ pick_first_ok() {
     return 1
 }
 
+# 校验 Alpine 镜像是否同时提供 APK 仓库索引和 netboot 启动组件。
+mirror_ok_for_alpine() {
+    local mirror=$1 ver=$2 arch=$3 flavour=$4 proto=${5:-https}
+    local base="$proto://$mirror/v$ver"
+
+    url_head_ok "$base/main/$arch/APKINDEX.tar.gz" &&
+        url_head_ok "$base/releases/$arch/netboot/vmlinuz-$flavour" &&
+        url_head_ok "$base/releases/$arch/netboot/initramfs-$flavour" &&
+        url_head_ok "$base/releases/$arch/netboot/modloop-$flavour"
+}
+
+pick_first_ok_alpine() {
+    local ver=$1 arch=$2 flavour=$3 proto=$4
+    shift 4
+    local candidate
+
+    probe_budget_init
+    for candidate in "$@"; do
+        [ -n "$candidate" ] || continue
+        if [ "$(probe_budget_left)" -le 0 ]; then
+            warn "Mirror probe budget exhausted (${MIRROR_PROBE_BUDGET}s); skipping: $candidate"
+            break
+        fi
+        if mirror_ok_for_alpine "$candidate" "$ver" "$arch" "$flavour" "$proto"; then
+            info false "Mirror selected: $candidate"
+            printf '%s\n' "$candidate"
+            return 0
+        fi
+        warn "Mirror unusable, trying next: $candidate"
+    done
+    return 1
+}
+
 
 setos() {
     local step=$1
@@ -622,8 +685,50 @@ setos() {
         set_var "${step}_$1" "$2"
     }
 
-    # Debian-only: 精简版只保留 Debian 目标系统配置。
-    # 后续如出现其它发行版名称，通常是宿主兼容或上游遗留注释。
+    # 精简版支持 Debian 与 Alpine 目标系统配置。
+    # 后续如出现其它发行版名称，通常是宿主兼容或引导组件来源。
+    setos_alpine() {
+        local mirror flavour
+
+        if [ "$no_cloud_kernel" = 1 ] || ! is_virt; then
+            flavour=lts
+        else
+            flavour=virt
+        fi
+
+        if is_in_china; then
+            mirror=$(pick_first_ok_alpine "$releasever" "$basearch" "$flavour" https \
+                mirrors.ustc.edu.cn/alpine \
+                mirrors.tuna.tsinghua.edu.cn/alpine \
+                mirror.nju.edu.cn/alpine \
+                dl-cdn.alpinelinux.org/alpine) || mirror=
+            if [ -z "$mirror" ]; then
+                warn "No mirror passed probing; falling back to dl-cdn.alpinelinux.org/alpine."
+                mirror=dl-cdn.alpinelinux.org/alpine
+                if ! mirror_ok_for_alpine "$mirror" "$releasever" "$basearch" "$flavour" https; then
+                    error_and_exit "No usable Alpine mirror found for v$releasever ($basearch, $flavour)."
+                fi
+            fi
+        else
+            mirror=dl-cdn.alpinelinux.org/alpine
+            if ! mirror_ok_for_alpine "$mirror" "$releasever" "$basearch" "$flavour" https; then
+                error_and_exit "Alpine mirror unreachable: $mirror (v$releasever $basearch $flavour)"
+            fi
+        fi
+
+        alpine_mirror=$mirror
+        set_osvar mirror "$mirror"
+        set_osvar flavour "$flavour"
+        # 宿主下载 vmlinuz / initramfs 强制使用 HTTPS（保留证书校验）；
+        # initramfs 阶段 alpine_repo / modloop 按上游经验走 HTTP：部分 ARM 机器（如 Oracle ARM）
+        # 在 initramfs 阶段未同步硬件时钟且无完整 CA 信任库，走 HTTPS 会直接失败；
+        # 软件包完整性仍由 apk 内置官方 RSA 公钥签名校验保障。
+        set_osvar vmlinuz "https://$mirror/v$releasever/releases/$basearch/netboot/vmlinuz-$flavour"
+        set_osvar initrd "https://$mirror/v$releasever/releases/$basearch/netboot/initramfs-$flavour"
+        set_osvar modloop "http://$mirror/v$releasever/releases/$basearch/netboot/modloop-$flavour"
+        set_osvar repo "http://$mirror/v$releasever/main"
+    }
+
     setos_debian() {
         is_debian_elts() {
             [ "$releasever" -le 11 ]
@@ -690,7 +795,7 @@ Continue?
             fi
             # 内核/initrd 用带安装器的归档源（Freexian 不提供 netboot）
             if is_in_china; then
-                initrd_mirror=mirror.nju.edu.cn/debian-archive/debian
+                initrd_mirror=mirrors.ustc.edu.cn/debian-archive/debian
             else
                 initrd_mirror=archive.debian.org/debian
             fi
@@ -698,12 +803,12 @@ Continue?
             # 不能再生成官方 security 条目，也不能因此丢掉 ELTS 源。
             security_mirror=
         else
-            # 主源：国内优先 NJU，失败依次回退其它国内镜像，最后回退官方源。
+            # 主源：国内优先中科大，失败依次回退清华 / 南京大学，最后回退官方源。
             if is_in_china; then
                 mirror=$(pick_first_ok mirror_ok_for_install http \
-                    mirror.nju.edu.cn/debian \
-                    mirrors.tuna.tsinghua.edu.cn/debian \
                     mirrors.ustc.edu.cn/debian \
+                    mirrors.tuna.tsinghua.edu.cn/debian \
+                    mirror.nju.edu.cn/debian \
                     deb.debian.org/debian) || mirror=
                 if [ -z "$mirror" ]; then
                     # 探测预算耗尽或全部不可用时，回退官方源再试一次；
@@ -734,9 +839,9 @@ Continue?
                 # 直接丢掉安全更新（那只会在装机后才发现系统没有安全源）。
                 probe_budget_init
                 security_mirror=$(pick_first_ok mirror_ok_for_security https \
-                    mirror.nju.edu.cn/debian-security \
-                    mirrors.tuna.tsinghua.edu.cn/debian-security \
                     mirrors.ustc.edu.cn/debian-security \
+                    mirrors.tuna.tsinghua.edu.cn/debian-security \
+                    mirror.nju.edu.cn/debian-security \
                     security.debian.org/debian-security) || security_mirror=
                 if [ -z "$security_mirror" ]; then
                     # 回退官方安全源；仍不通才关闭安全服务并明确告警。
@@ -779,7 +884,7 @@ Continue?
 
         # firmware 下载源
         if is_in_china; then
-            cdimage_mirror=https://mirror.nju.edu.cn/debian-cdimage
+            cdimage_mirror=https://mirrors.ustc.edu.cn/debian-cdimage
         else
             cdimage_mirror=https://cdimage.debian.org/images # 在瑞典，不是 cdn
             # cloud.debian.org 同样在瑞典，不是 cdn
@@ -821,16 +926,21 @@ Continue?
 
     case "$distro" in
     debian) setos_debian ;;
+    alpine) setos_alpine ;;
     *) error_and_exit "Unsupported distro: $distro" ;;
     esac
 
-    # Debian <=256M 必须使用云内核，否则不够内存
+    # <=256M 内存约束：Debian 必须用云内核，Alpine 必须用 virt 内核
     if [ "$ram_size" -le 256 ]; then
-        case "$nextos_kernel" in
-        linux-image-cloud-*) ;;
-        *) error_and_exit "RAM <= 256 MB requires a cloud kernel; cannot use the selected normal kernel." ;;
-        esac
-        exit_if_cant_use_cloud_kernel
+        if [ "$distro" = debian ]; then
+            case "$nextos_kernel" in
+            linux-image-cloud-*) ;;
+            *) error_and_exit "RAM <= 256 MB requires a cloud kernel; cannot use the selected normal kernel." ;;
+            esac
+            exit_if_cant_use_cloud_kernel
+        elif [ "$distro" = alpine ] && [ "$no_cloud_kernel" = 1 ]; then
+            error_and_exit "RAM <= 256 MB requires the virt kernel on Alpine; cannot use --no-cloud-kernel."
+        fi
     fi
 
 }
@@ -841,7 +951,9 @@ verify_os_name() {
         usage_and_exit
     fi
 
-    for os in 'debian 9|10|11|12|13'; do
+    for os in \
+        'debian 9|10|11|12|13' \
+        'alpine 3.21|3.22|3.23|3.24|3.25'; do
         read -r ds vers <<<"$os"
         vers_=${vers//\./\\\.}
         finalos=$(echo "$@" | to_lower | sed -n -E "s,^($ds)[ :-]?(|$vers_)$,\1 \2,p")
@@ -855,7 +967,7 @@ verify_os_name() {
         fi
     done
 
-    error "Please specify debian [version]"
+    error "Please specify debian [version] or alpine [version]"
     usage_and_exit
 }
 
@@ -919,6 +1031,9 @@ install_pkg() {
             case "$pkg_mgr" in
             *) pkg="binutils" ;;
             esac
+            ;;
+        btrfs)
+            pkg="btrfs-progs"
             ;;
         xz)
             case "$pkg_mgr" in
@@ -1140,7 +1255,7 @@ check_ram() {
     fi
 
     # Debian 9-11 的 installer 不支持安全创建 Btrfs swapfile，低内存时无法扩展内存。
-    if [ "$releasever" -le 11 ] && [ "$ram_size" -lt 512 ]; then
+    if [ "$distro" = debian ] && [ "$releasever" -le 11 ] && [ "$ram_size" -lt 512 ]; then
         error_and_exit "Could not install Debian $releasever with Btrfs: RAM < 512 MB."
     fi
 }
@@ -1197,8 +1312,8 @@ is_use_local_extlinux() {
 
 is_mbr_using_grub() {
     find_main_disk
-    # 各发行版不一定自带 strings hexdump xxd od 命令
-    head -c 440 /dev/$xda | grep --text -iq 'GRUB'
+    # 各发行版不一定自带 strings hexdump xxd od 命令；用 -a 兼容 BusyBox grep
+    head -c 440 /dev/$xda | grep -a -iq 'GRUB'
 }
 
 to_upper() {
@@ -1574,17 +1689,20 @@ install_grub_linux_efi() {
 
     grub_efi=$(get_grub_efi_filename)
 
-    # 这里从 Fedora 仓库下载的是通用 GRUB EFI 二进制，仅用于引导 Debian installer。
+    # 这里从 Fedora 仓库下载的是通用 GRUB EFI 二进制，仅用于引导重装环境。
     # 本项目没有 Fedora 安装目标支持。
     # 不要用 download.fedoraproject.org，ipv6 环境可能跳转失败
-    if is_in_china; then
-        mirror=https://mirror.nju.edu.cn/fedora
-    else
-        mirror=https://d2lzkl7pfhq30w.cloudfront.net/pub/fedora/linux
-    fi
-
     fedora_ver=43
-    curl -Lo "$tmp/$grub_efi" "$mirror/releases/$fedora_ver/Everything/$basearch/os/EFI/BOOT/$grub_efi"
+    local grub_path="releases/$fedora_ver/Everything/$basearch/os/EFI/BOOT/$grub_efi"
+    if is_in_china; then
+        download_file "$tmp/$grub_efi" \
+            "https://mirrors.ustc.edu.cn/fedora/$grub_path" \
+            "https://mirror.nju.edu.cn/fedora/$grub_path" \
+            "https://d2lzkl7pfhq30w.cloudfront.net/pub/fedora/linux/$grub_path" || exit 1
+    else
+        download_file "$tmp/$grub_efi" \
+            "https://d2lzkl7pfhq30w.cloudfront.net/pub/fedora/linux/$grub_path" || exit 1
+    fi
 
     add_efi_entry_in_linux $tmp/$grub_efi
 }
@@ -1651,9 +1769,9 @@ build_extra_cmdline() {
     # https://salsa.debian.org/installer-team/rootskel/-/blob/master/src/lib/debian-installer-startup.d/S02module-params?ref_type=heads
     for key in confhome force_cn main_disk \
         elts deb_mirror security_host disable_apt_services \
-        ssh_port hostname timezone bbr ethx; do
+        ssh_port hostname timezone bbr ethx no_cloud_kernel; do
         value=${!key}
-        if [ "$key" = bbr ] || [ "$key" = ethx ] || [ "$key" = disable_apt_services ]; then
+        if [ "$key" = bbr ] || [ "$key" = ethx ] || [ "$key" = no_cloud_kernel ] || [ "$key" = disable_apt_services ]; then
             if [ -n "$value" ]; then
                 extra_cmdline+=" extra_$key=$value"
             fi
@@ -1670,6 +1788,13 @@ build_extra_cmdline() {
     fi
 }
 
+echo_tmp_ttys() {
+    case "$basearch" in
+    x86_64) echo "console=ttyS0,115200n8 console=tty0" ;;
+    aarch64) echo "console=ttyS0,115200n8 console=ttyAMA0,115200n8 console=tty0" ;;
+    esac
+}
+
 get_entry_name() {
     printf 'reinstall ('
     printf '%s' "$distro"
@@ -1681,21 +1806,25 @@ get_entry_name() {
 
 # shellcheck disable=SC2154
 build_nextos_cmdline() {
-    nextos_cmdline="lowmem/low=1 auto=true priority=critical"
-    nextos_cmdline+=" url=$nextos_ks"
-    nextos_cmdline+=" mirror/http/hostname=${nextos_udeb_mirror%/*}"
-    nextos_cmdline+=" mirror/http/directory=/${nextos_udeb_mirror##*/}"
-    nextos_cmdline+=" base-installer/kernel/image=$nextos_kernel"
-    # 安全源主机名（debconf 只接受主机名，apt-setup 会补 /debian-security）
-    # 为空时使用官方默认值，由 preseed 里的 debconf 设置负责关闭服务。
-    if [ -n "$security_host" ]; then
-        nextos_cmdline+=" apt-setup/security_host=$security_host"
-    fi
-    if [ "${nextos_releasever:-0}" -ge 13 ]; then
-        nextos_cmdline+=" systemd.ssh_auto=no"
+    if [ "$nextos_distro" = alpine ]; then
+        nextos_cmdline="alpine_repo=$nextos_repo modloop=$nextos_modloop $(echo_tmp_ttys)"
+    else
+        nextos_cmdline="lowmem/low=1 auto=true priority=critical"
+        nextos_cmdline+=" url=$nextos_ks"
+        nextos_cmdline+=" mirror/http/hostname=${nextos_udeb_mirror%/*}"
+        nextos_cmdline+=" mirror/http/directory=/${nextos_udeb_mirror##*/}"
+        nextos_cmdline+=" base-installer/kernel/image=$nextos_kernel"
+        # 安全源主机名（debconf 只接受主机名，apt-setup 会补 /debian-security）
+        # 为空时使用官方默认值，由 preseed 里的 debconf 设置负责关闭服务。
+        if [ -n "$security_host" ]; then
+            nextos_cmdline+=" apt-setup/security_host=$security_host"
+        fi
+        if [ "${nextos_releasever:-0}" -ge 13 ]; then
+            nextos_cmdline+=" systemd.ssh_auto=no"
+        fi
     fi
 
-    # 安装器阶段不追加 console 参数，避免 Debian installer 界面被固定到串口。
+    # Debian 安装器阶段不追加 console 参数，避免 Debian installer 界面被固定到串口。
     # nextos_cmdline+=" mem=256M"
     # nextos_cmdline+=" lowmem=+1"
 }
@@ -2187,6 +2316,104 @@ get_ip_conf_cmd() {
 }
 
 
+mod_initrd_alpine() {
+    local txt_to_grep
+
+    # 预先识别主盘，并把全部安装参数与辅助脚本打入 initrd，
+    # 避免重启进入 Alpine netboot 后再依赖访问 GitHub Raw。
+    find_main_disk
+
+    curl -Lo "$initrd_dir/alpine-install.sh" "$confhome/alpine-install.sh"
+    if ! grep -iq "$SCRIPT_VERSION" "$initrd_dir/alpine-install.sh"; then
+        error_and_exit "
+This script is outdated, please download reinstall.sh again.
+脚本有更新，请重新下载 reinstall.sh"
+    fi
+    curl -Lo "$initrd_dir/configs/fix-eth-name.sh" "$confhome/fix-eth-name.sh"
+    curl -Lo "$initrd_dir/configs/fix-eth-name.initd" "$confhome/fix-eth-name.initd"
+    curl -Lo "$initrd_dir/configs/ttys.sh" "$confhome/ttys.sh"
+    chmod a+x \
+        "$initrd_dir/alpine-install.sh" \
+        "$initrd_dir/configs/fix-eth-name.sh" \
+        "$initrd_dir/configs/fix-eth-name.initd" \
+        "$initrd_dir/configs/ttys.sh"
+
+    printf '%s\n' "$main_disk" >"$initrd_dir/configs/main_disk"
+    printf '%s\n' "${ssh_port:-}" >"$initrd_dir/configs/ssh_port"
+    printf '%s\n' "${hostname:-}" >"$initrd_dir/configs/hostname"
+    printf '%s\n' "${timezone:-}" >"$initrd_dir/configs/timezone"
+    printf '%s\n' "${bbr:-0}" >"$initrd_dir/configs/bbr"
+    printf '%s\n' "${ethx:-0}" >"$initrd_dir/configs/ethx"
+    printf '%s\n' "${no_cloud_kernel:-0}" >"$initrd_dir/configs/no_cloud_kernel"
+    printf '%s\n' "${force_cn:-0}" >"$initrd_dir/configs/force_cn"
+    printf '%s\n' "${alpine_mirror:-}" >"$initrd_dir/configs/alpine_mirror"
+    if is_grub_dir_linked; then
+        printf '1\n' >"$initrd_dir/configs/link_grub_dir"
+    else
+        printf '0\n' >"$initrd_dir/configs/link_grub_dir"
+    fi
+
+    # 修补 /usr/share/udhcpc/default.script（采纳上游做法）：
+    # 1. deconfig 提前返回，避免清掉静态或已有地址；
+    # 2. bound 时若带 ipv6 变量（udhcpc6），直接配置 IPv6 地址；
+    # 3. 允许配置 IPv4 onlink 网关。
+    # shellcheck disable=SC2329
+    udhcpc() {
+        if [ "$1" = deconfig ]; then
+            return
+        fi
+        if [ "$1" = bound ] && [ -n "$ipv6" ]; then
+            # shellcheck disable=SC2154
+            ip -6 addr add "$ipv6" dev "$interface"
+            ip link set dev "$interface" up
+            return
+        fi
+    }
+
+    get_function_content udhcpc |
+        insert_into_file usr/share/udhcpc/default.script after 'deconfig\|renew\|bound'
+
+    sed -Ei 's,(0\.0\.0\.0\/0),"\1 onlink",' usr/share/udhcpc/default.script
+
+    # 接管 initramfs 网络配置，Alpine 依据 MAC_ADDRESS 判断网络已就绪
+    insert_into_file init after 'configure_ip\(\)' <<EOF
+        depmod
+        [ -d /sys/module/ipv6 ] || modprobe ipv6
+        $(get_ip_conf_cmd)
+        MAC_ADDRESS=1
+        return
+EOF
+
+    # switch_root 前把安装脚本、trans.sh 和 configs 移入 sysroot，通过 OpenRC local.d 自动启动
+    insert_into_file init before '^exec (/bin/busybox )?switch_root' <<'EOF'
+        cp /alpine-install.sh "$sysroot/etc/local.d/trans.start"
+        chmod a+x "$sysroot/etc/local.d/trans.start"
+        ln -sf /etc/init.d/local "$sysroot/etc/runlevels/default/"
+
+        cp /trans.sh "$sysroot/trans.sh"
+        chmod a+x "$sysroot/trans.sh"
+
+        if [ -d /configs ]; then
+            cp -r /configs "$sysroot/"
+            rm -rf /configs
+        fi
+EOF
+
+    # 采纳上游修复（808e13b）：Alpine 3.24+ liveos getty 运行在 tty0 导致终端冲突
+    # shellcheck disable=SC2016
+    txt_to_grep='done < "$ROOT"/sys/class/tty/"$1"/active'
+    if grep -qF "$txt_to_grep" init; then
+        insert_into_file init replace "$txt_to_grep" -F <<'EOF'
+done < <(cat "$ROOT"/sys/class/tty/"$1"/active | xargs -n 1)
+EOF
+    fi
+
+    # 无法进入 Alpine 时在紧急恢复 shell 打印网络探测状态
+    insert_into_file init after 'Launching initramfs emergency recovery shell' -F <<'EOF' || true
+(cd /dev/netconf && grep -r . . >&2 || true)
+EOF
+}
+
 mod_initrd() {
     info "mod $nextos_distro initrd"
     install_pkg gzip cpio
@@ -2209,8 +2436,7 @@ This script is outdated, please download reinstall.sh again.
     fi
 
     curl -Lo $initrd_dir/initrd-network.sh $confhome/initrd-network.sh
-    curl -Lo $initrd_dir/patch-partman-btrfs.sh $confhome/patch-partman-btrfs.sh
-    chmod a+x $initrd_dir/trans.sh $initrd_dir/initrd-network.sh $initrd_dir/patch-partman-btrfs.sh
+    chmod a+x $initrd_dir/trans.sh $initrd_dir/initrd-network.sh
 
     # 保存配置
     mkdir -p $initrd_dir/configs
@@ -2219,10 +2445,23 @@ This script is outdated, please download reinstall.sh again.
     else
         save_password $initrd_dir/configs
     fi
+    printf '%s\n' "$nextos_distro" >$initrd_dir/configs/distro
     printf '%s\n' "$nextos_releasever" >$initrd_dir/configs/releasever
     printf '%s\n' "$zstd_level" >$initrd_dir/configs/zstd_level
 
-    mod_initrd_debian
+    case "$nextos_distro" in
+    debian)
+        curl -Lo $initrd_dir/patch-partman-btrfs.sh $confhome/patch-partman-btrfs.sh
+        chmod a+x $initrd_dir/patch-partman-btrfs.sh
+        mod_initrd_debian
+        ;;
+    alpine)
+        mod_initrd_alpine
+        ;;
+    *)
+        error_and_exit "Unsupported initrd distro: $nextos_distro"
+        ;;
+    esac
 
     # 虚拟化环境下精简 initrd，尽量减少内存占用
     if is_virt; then
@@ -2251,54 +2490,59 @@ remove_useless_initrd_files() {
     rm -rf sbin/wpa_supplicant
     rm -rf usr/lib/libasound.so.*
     rm -rf usr/share/alsa
-    (
-        cd lib/modules/*/kernel/drivers/net/ethernet/
-        for item in *; do
-            case "$item" in
-            # 甲骨文 arm 用自定义镜像支持设为 mlx5 vf 网卡，且不是 azure 那样显示两个网卡
-            amazon | google | mellanox | realtek) ;;
-            intel)
-                (
-                    cd "$item"
-                    for sub_item in *; do
-                        case "$sub_item" in
-                        # 有 e100.ko e1000文件夹 e1000e文件夹
-                        e100* | lib* | *vf) ;;
-                        *) rm -rf $sub_item ;;
-                        esac
-                    done
-                )
-                ;;
-            *) rm -rf $item ;;
-            esac
-        done
-    )
-    (
-        cd lib/modules/*/kernel
-        for item in \
-            net/mac80211 \
-            net/wireless \
-            net/bluetooth \
-            drivers/mmc \
-            drivers/mtd \
-            drivers/ssb \
-            drivers/mfd \
-            drivers/bcma \
-            drivers/pcmcia \
-            drivers/parport \
-            drivers/platform \
-            drivers/staging \
-            drivers/net/usb \
-            drivers/net/bonding \
-            drivers/net/wireless \
-            drivers/input/rmi4 \
-            drivers/input/touchscreen \
-            drivers/bus/mhi \
-            drivers/char/pcmcia \
-            drivers/misc/cardreader; do
-            rm -rf $item
-        done
-    )
+    for eth_dir in lib/modules/*/kernel/drivers/net/ethernet; do
+        [ -d "$eth_dir" ] || continue
+        (
+            cd "$eth_dir"
+            for item in *; do
+                case "$item" in
+                # 甲骨文 arm 用自定义镜像支持设为 mlx5 vf 网卡，且不是 azure 那样显示两个网卡
+                amazon | google | mellanox | realtek | pensando) ;;
+                intel)
+                    (
+                        cd "$item"
+                        for sub_item in *; do
+                            case "$sub_item" in
+                            # 有 e100.ko e1000文件夹 e1000e文件夹
+                            e100* | lib* | *vf | idpf) ;;
+                            *) rm -rf $sub_item ;;
+                            esac
+                        done
+                    )
+                    ;;
+                *) rm -rf $item ;;
+                esac
+            done
+        )
+    done
+    for kernel_dir in lib/modules/*/kernel; do
+        [ -d "$kernel_dir" ] || continue
+        (
+            cd "$kernel_dir"
+            for item in \
+                net/mac80211 \
+                net/wireless \
+                net/bluetooth \
+                drivers/mtd \
+                drivers/ssb \
+                drivers/mfd \
+                drivers/bcma \
+                drivers/pcmcia \
+                drivers/parport \
+                drivers/platform \
+                drivers/staging \
+                drivers/net/usb \
+                drivers/net/bonding \
+                drivers/net/wireless \
+                drivers/input/rmi4 \
+                drivers/input/touchscreen \
+                drivers/bus/mhi \
+                drivers/char/pcmcia \
+                drivers/misc/cardreader; do
+                rm -rf $item
+            done
+        )
+    done
 
     # 显示精简后的大小
     du -sh .
@@ -2481,7 +2725,7 @@ done
 verify_os_name "$@"
 
 # Btrfs 从 Linux 5.1 起支持在 mount 选项中指定 Zstd 等级。
-if [ -n "$zstd_level" ] && [ "$releasever" -le 10 ]; then
+if [ "$distro" = debian ] && [ -n "$zstd_level" ] && [ "$releasever" -le 10 ]; then
     error_and_exit "--zstd-level requires Debian 11 or later."
 fi
 
@@ -2537,7 +2781,6 @@ phase_start 'check ram'
 check_ram
 phase_end
 
-# 仅支持 Debian 安装器路径
 # 镜像探测也计入耗时：国内网络差时这一步可能最慢
 phase_start 'select mirrors'
 setos nextos $distro $releasever
@@ -2583,101 +2826,111 @@ fi
 phase_start 'download vmlinuz and initrd'
 vmlinuz_urls="$nextos_vmlinuz"
 initrd_urls="$nextos_initrd"
-
-# ELTS 的主源只有归档镜像能提供 netboot，追加归档作为回退。
-# shellcheck disable=SC2154
-if is_debian_elts; then
-    alt=archive.debian.org/debian
-    vmlinuz_urls+=" https://$alt/$nextos_initrd_subdir/linux"
-    initrd_urls+=" https://$alt/$nextos_initrd_subdir/initrd.gz"
-fi
-
-# 镜像的 images/ 目录带 SHA256SUMS，用于校验 linux / initrd.gz。
-# 注意：清单里同时有 cdrom/、hd-media/、netboot/gtk/ 等多套文件，
-# 必须精确匹配 netboot/debian-installer/<arch>/ 下的那个，否则会校验错对象。
-#
-# 这里刻意不复用 curl()：清单只有几 KB，必须用短超时且只请求一次。
-# 复用 curl() 的重试逻辑会让一次取清单放大成数分钟等待，
-# 而分别取 linux 和 initrd 会导致重复下载同一份清单。
-# 返回值：0 = 已解析；1 = 确认不存在(404)；2 = 网络/TLS/5xx 等暂时性失败
-SUMS_CONNECT_TIMEOUT=8
-SUMS_MAX_TIME=20
-fetch_netboot_sums() {
-    local sums_url=$1 arch=$2 dest=$3
-    local http_code rc
-
-    http_code=$(command curl \
-        --connect-timeout "$SUMS_CONNECT_TIMEOUT" \
-        --max-time "$SUMS_MAX_TIME" \
-        --max-redirs 5 -sSL -o "$dest" -w '%{http_code}' \
-        "$sums_url" 2>/dev/null)
-    rc=$?
-
-    if [ $rc -ne 0 ]; then
-        # 6 = 无法解析主机，7 = 连不上，28 = 超时，35/60 = TLS
-        echo "SHA256SUMS request failed (curl exit $rc): $sums_url" >&2
-        return 2
-    fi
-
-    case "$http_code" in
-    200)
-        # 解析出两个哈希，写进 key=value 文件，供后续分别判断
-        printf '%s\n' \
-            "vmlinuz_sha=$(awk -v want="./netboot/debian-installer/$arch/linux" '$2 == want { print $1; exit }' "$dest")" \
-            "initrd_sha=$(awk -v want="./netboot/debian-installer/$arch/initrd.gz" '$2 == want { print $1; exit }' "$dest")" \
-            >"$dest.parsed"
-        return 0
-        ;;
-    404)
-        echo "SHA256SUMS not published by this mirror (404): $sums_url" >&2
-        return 1
-        ;;
-    *)
-        echo "SHA256SUMS returned HTTP $http_code: $sums_url" >&2
-        return 2
-        ;;
-    esac
-}
-
-# SHA256SUMS 位于 images/ 目录（netboot/ 的上一级）
-sums_url=https://$initrd_mirror/${nextos_initrd_subdir%%/netboot/*}/SHA256SUMS
-sums_file=$tmp/netboot-SHA256SUMS
-# 注意：不要写成 "cmd || state=$?"，那样成功时 state 会保留初值，
-# 从而把正常情况误判成网络失败。
-sums_state=0
-fetch_netboot_sums "$sums_url" "$basearch_alt" "$sums_file" || sums_state=$?
 vmlinuz_sha=
 initrd_sha=
-if [ "$sums_state" = 0 ] && [ -f "$sums_file.parsed" ]; then
-    # shellcheck source=/dev/null
-    . "$sums_file.parsed"
-fi
 
-# 分别判断：任一哈希缺失就只对缺失的那个放弃校验，不影响另一个。
-# Debian 12/13 的镜像通常都有清单；清单存在却拿不到（临时性失败）时，
-# 视为镜像异常，直接中止，转入无校验下载是不可接受的降级。
-if [ "$sums_state" = 2 ]; then
-    if [ "$releasever" -ge 12 ]; then
-        error_and_exit "Cannot fetch SHA256SUMS (network/TLS error) from $sums_url.
+if [ "$nextos_distro" = debian ]; then
+    # ELTS 的主源只有归档镜像能提供 netboot，追加归档作为回退。
+    # shellcheck disable=SC2154
+    if is_debian_elts; then
+        alt=archive.debian.org/debian
+        vmlinuz_urls+=" https://$alt/$nextos_initrd_subdir/linux"
+        initrd_urls+=" https://$alt/$nextos_initrd_subdir/initrd.gz"
+    fi
+
+    # 镜像的 images/ 目录带 SHA256SUMS，用于校验 linux / initrd.gz。
+    # 注意：清单里同时有 cdrom/、hd-media/、netboot/gtk/ 等多套文件，
+    # 必须精确匹配 netboot/debian-installer/<arch>/ 下的那个，否则会校验错对象。
+    #
+    # 这里刻意不复用 curl()：清单只有几 KB，必须用短超时且只请求一次。
+    # 复用 curl() 的重试逻辑会让一次取清单放大成数分钟等待，
+    # 而分别取 linux 和 initrd 会导致重复下载同一份清单。
+    # 返回值：0 = 已解析；1 = 确认不存在(404)；2 = 网络/TLS/5xx 等暂时性失败
+    SUMS_CONNECT_TIMEOUT=8
+    SUMS_MAX_TIME=20
+    fetch_netboot_sums() {
+        local sums_url=$1 arch=$2 dest=$3
+        local http_code rc
+
+        http_code=$(command curl \
+            --connect-timeout "$SUMS_CONNECT_TIMEOUT" \
+            --max-time "$SUMS_MAX_TIME" \
+            --max-redirs 5 -sSL -o "$dest" -w '%{http_code}' \
+            "$sums_url" 2>/dev/null)
+        rc=$?
+
+        if [ $rc -ne 0 ]; then
+            # 6 = 无法解析主机，7 = 连不上，28 = 超时，35/60 = TLS
+            echo "SHA256SUMS request failed (curl exit $rc): $sums_url" >&2
+            return 2
+        fi
+
+        case "$http_code" in
+        200)
+            # 解析出两个哈希，写进 key=value 文件，供后续分别判断
+            printf '%s\n' \
+                "vmlinuz_sha=$(awk -v want="./netboot/debian-installer/$arch/linux" '$2 == want { print $1; exit }' "$dest")" \
+                "initrd_sha=$(awk -v want="./netboot/debian-installer/$arch/initrd.gz" '$2 == want { print $1; exit }' "$dest")" \
+                >"$dest.parsed"
+            return 0
+            ;;
+        404)
+            echo "SHA256SUMS not published by this mirror (404): $sums_url" >&2
+            return 1
+            ;;
+        *)
+            echo "SHA256SUMS returned HTTP $http_code: $sums_url" >&2
+            return 2
+            ;;
+        esac
+    }
+
+    # SHA256SUMS 位于 images/ 目录（netboot/ 的上一级）
+    sums_url=https://$initrd_mirror/${nextos_initrd_subdir%%/netboot/*}/SHA256SUMS
+    sums_file=$tmp/netboot-SHA256SUMS
+    # 注意：不要写成 "cmd || state=$?"，那样成功时 state 会保留初值，
+    # 从而把正常情况误判成网络失败。
+    sums_state=0
+    fetch_netboot_sums "$sums_url" "$basearch_alt" "$sums_file" || sums_state=$?
+    if [ "$sums_state" = 0 ] && [ -f "$sums_file.parsed" ]; then
+        # shellcheck source=/dev/null
+        . "$sums_file.parsed"
+    fi
+
+    # 分别判断：任一哈希缺失就只对缺失的那个放弃校验，不影响另一个。
+    # Debian 12/13 的镜像通常都有清单；清单存在却拿不到（临时性失败）时，
+    # 视为镜像异常，直接中止，转入无校验下载是不可接受的降级。
+    if [ "$sums_state" = 2 ]; then
+        if [ "$releasever" -ge 12 ]; then
+            error_and_exit "Cannot fetch SHA256SUMS (network/TLS error) from $sums_url.
 Refusing to continue with unverified installer files."
-    fi
-    warn "SHA256SUMS unavailable (network/TLS error); installer files will not be checksum-verified."
-fi
-if [ -z "$vmlinuz_sha" ] || [ -z "$initrd_sha" ]; then
-    if [ "$sums_state" = 0 ]; then
-        if [ -z "$vmlinuz_sha" ]; then
-            warn "SHA256SUMS has no 'linux' entry for $basearch_alt; vmlinuz will not be verified."
         fi
-        if [ -z "$initrd_sha" ]; then
-            warn "SHA256SUMS has no 'initrd.gz' entry for $basearch_alt; initrd will not be verified."
+        warn "SHA256SUMS unavailable (network/TLS error); installer files will not be checksum-verified."
+    fi
+    if [ -z "$vmlinuz_sha" ] || [ -z "$initrd_sha" ]; then
+        if [ "$sums_state" = 0 ]; then
+            if [ -z "$vmlinuz_sha" ]; then
+                warn "SHA256SUMS has no 'linux' entry for $basearch_alt; vmlinuz will not be verified."
+            fi
+            if [ -z "$initrd_sha" ]; then
+                warn "SHA256SUMS has no 'initrd.gz' entry for $basearch_alt; initrd will not be verified."
+            fi
         fi
     fi
-fi
-if [ -n "$vmlinuz_sha" ] && [ -n "$initrd_sha" ]; then
-    info false "Using SHA256SUMS from $sums_url"
+    if [ -n "$vmlinuz_sha" ] && [ -n "$initrd_sha" ]; then
+        info false "Using SHA256SUMS from $sums_url"
+    fi
+elif [ "$nextos_distro" = alpine ]; then
+    # 国内镜像下载失败时回退到官方 CDN（全程保留 HTTPS 证书校验）
+    # shellcheck disable=SC2154
+    if [ "$nextos_mirror" != dl-cdn.alpinelinux.org/alpine ]; then
+        alt=dl-cdn.alpinelinux.org/alpine
+        vmlinuz_urls+=" https://$alt/v$releasever/releases/$basearch/netboot/vmlinuz-$nextos_flavour"
+        initrd_urls+=" https://$alt/v$releasever/releases/$basearch/netboot/initramfs-$nextos_flavour"
+    fi
 fi
 
-# 分别判断：有哈希就强制校验，没有就明确告警后再下载
+# 分别判断：有哈希就强制校验，没有就直接下载（保留 HTTPS 校验）
 if [ -n "$vmlinuz_sha" ]; then
     download_file /reinstall-vmlinuz --sha256 "$vmlinuz_sha" $vmlinuz_urls || exit 1
 else
@@ -2689,11 +2942,16 @@ else
     download_file /reinstall-initrd $initrd_urls || exit 1
 fi
 if is_use_firmware; then
-    download_file /reinstall-firmware $nextos_firmware || exit 1
+    firmware_urls="$nextos_firmware"
+    if is_in_china; then
+        firmware_urls+=" https://mirror.nju.edu.cn/debian-cdimage/unofficial/non-free/firmware/$nextos_codename/current/firmware.cpio.gz"
+        firmware_urls+=" https://cdimage.debian.org/images/unofficial/non-free/firmware/$nextos_codename/current/firmware.cpio.gz"
+    fi
+    download_file /reinstall-firmware $firmware_urls || exit 1
 fi
 phase_end
 
-# 修改 debian initrd
+# 修改 initrd
 phase_start 'modify initrd'
 mod_initrd
 phase_end
