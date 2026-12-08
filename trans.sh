@@ -19,7 +19,6 @@ get_ra_to() {
             _ra="$(rdisc6 -1 "$ethx" || true)"
         else
             _ra=""
-            ra_unavailable=1
         fi
     fi
     eval "$1='$_ra'"
@@ -268,7 +267,6 @@ EOF
     for ethx in $(get_eths); do
         mode=auto
         _ra=
-        ra_unavailable=
 
         # 安装期内核和目标系统内核的网卡命名可能不一致，因此保留 MAC 标记
         # 安装系统时 ens18

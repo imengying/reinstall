@@ -85,7 +85,6 @@ trap_err() {
 }
 
 usage_and_exit() {
-    # 引号定界符：正文含 $ 和 ` 字样，不能被 shell 展开
     cat <<'EOF'
 Usage: ./reinstall.sh debian [9|10|11|12|13]
        ./reinstall.sh alpine [3.21|3.22|3.23|3.24|3.25]
@@ -101,16 +100,8 @@ Usage: ./reinstall.sh debian [9|10|11|12|13]
                        [--ethx]
                        [--jsdelivr]
 
-WARNING: --password is parsed by your shell before this script sees it.
-         Inside double quotes bash expands $var, `cmd` and !history, so a
-         password like "a$7b!1c" silently becomes something else.
-         Quote with SINGLE quotes, or just omit --password and type it when
-         prompted (recommended; also keeps it out of shell history).
-
-         注意：--password 的值会先经过 shell 解析。双引号内的 $变量、`命令`
-         和 !历史 都会被展开，例如 "a$7b!1c" 会被改写成别的字符串。
-         含特殊字符时请使用单引号，或省略 --password 由脚本交互式询问（推荐）。
-
+Note: Quote --password with SINGLE quotes if it contains special characters,
+      or omit it for interactive input / random generation.
 EOF
     exit 1
 }
@@ -504,39 +495,14 @@ set_var() {
     printf -v "$1" '%s' "$2"
 }
 
-# 简单可用性检测：只看能否拿到指定文件，不做 ping。
-# 必须跟随重定向（-L）并限制次数，否则 301/302 会被误判为可用；
-# 也不能用 -I 的首次状态判断，因为镜像常把 HEAD 重定向到 CDN。
-# 不做 TLS 降级：证书无效的镜像不应被选中。
+# 简单可用性检测（可选首参 -I 用于大文件的 HEAD 探测）：
+# 跟随重定向（-L）并用最终状态码判断，不做 TLS 降级，受剩余探测预算约束。
 url_ok() {
-    local url=$1 code budget max_time connect_timeout
-
-    # 跟随重定向（-L）并限制次数，否则 301/302 会被误判为可用。
-    # 用最终响应码而不是 curl 退出码判断，避免把 404 页面当成成功。
-    # 不做 TLS 降级：证书无效的镜像不应被选中。
-    # 超时受剩余预算约束：预算只剩 N 秒时，本次最多再等 N 秒。
-    budget=$(probe_budget_left)
-    if [ "$budget" -le 0 ]; then
-        return 1
+    local -a head_flag=()
+    if [ "$1" = -I ]; then
+        head_flag=(-I)
+        shift
     fi
-    max_time=$budget
-    [ "$max_time" -gt 12 ] && max_time=12
-    connect_timeout=$max_time
-    [ "$connect_timeout" -gt 6 ] && connect_timeout=6
-
-    code=$(command curl \
-        --connect-timeout "$connect_timeout" --max-time "$max_time" \
-        --max-redirs 5 --proto-redir '=https,http' \
-        -sSL -o /dev/null -w '%{http_code}' "$url" 2>/dev/null) || return 1
-    case "$code" in
-    2??) return 0 ;;
-    *) return 1 ;;
-    esac
-}
-
-# 针对较大文件（例如 Alpine netboot 的 modloop/initramfs）使用 HEAD 探测可用性，
-# 避免探测阶段下载几十 MB 数据；跟随重定向并保留 TLS 校验。
-url_head_ok() {
     local url=$1 code budget max_time connect_timeout
 
     budget=$(probe_budget_left)
@@ -551,7 +517,7 @@ url_head_ok() {
     code=$(command curl \
         --connect-timeout "$connect_timeout" --max-time "$max_time" \
         --max-redirs 5 --proto-redir '=https,http' \
-        -I -sSL -o /dev/null -w '%{http_code}' "$url" 2>/dev/null) || return 1
+        "${head_flag[@]}" -sSL -o /dev/null -w '%{http_code}' "$url" 2>/dev/null) || return 1
     case "$code" in
     2??) return 0 ;;
     *) return 1 ;;
@@ -646,10 +612,10 @@ mirror_ok_for_alpine() {
     local mirror=$1 ver=$2 arch=$3 flavour=$4 proto=${5:-https}
     local base="$proto://$mirror/v$ver"
 
-    url_head_ok "$base/main/$arch/APKINDEX.tar.gz" &&
-        url_head_ok "$base/releases/$arch/netboot/vmlinuz-$flavour" &&
-        url_head_ok "$base/releases/$arch/netboot/initramfs-$flavour" &&
-        url_head_ok "$base/releases/$arch/netboot/modloop-$flavour"
+    url_ok -I "$base/main/$arch/APKINDEX.tar.gz" &&
+        url_ok -I "$base/releases/$arch/netboot/vmlinuz-$flavour" &&
+        url_ok -I "$base/releases/$arch/netboot/initramfs-$flavour" &&
+        url_ok -I "$base/releases/$arch/netboot/modloop-$flavour"
 }
 
 pick_first_ok_alpine() {
@@ -716,7 +682,6 @@ setos() {
             fi
         fi
 
-        alpine_mirror=$mirror
         set_osvar mirror "$mirror"
         set_osvar flavour "$flavour"
         # 宿主下载 vmlinuz / initramfs 强制使用 HTTPS（保留证书校验）；
@@ -1025,16 +990,9 @@ install_pkg() {
     }
 
     cmd_to_pkg() {
-        unset USE
         case $cmd in
-        ar)
-            case "$pkg_mgr" in
-            *) pkg="binutils" ;;
-            esac
-            ;;
-        btrfs)
-            pkg="btrfs-progs"
-            ;;
+        ar) pkg="binutils" ;;
+        btrfs) pkg="btrfs-progs" ;;
         xz)
             case "$pkg_mgr" in
             apt-get) pkg="xz-utils" ;;
@@ -1060,79 +1018,8 @@ install_pkg() {
             *) pkg="util-linux" ;;
             esac
             ;;
-        hexdump)
-            case "$pkg_mgr" in
-            apt-get) pkg="bsdmainutils" ;;
-            *) pkg="util-linux" ;;
-            esac
-            ;;
-        unsquashfs)
-            case "$pkg_mgr" in
-            zypper) pkg="squashfs" ;;
-            emerge) pkg="squashfs-tools" && export USE="lzma" ;;
-            *) pkg="squashfs-tools" ;;
-            esac
-            ;;
-        nslookup | dig)
-            case "$pkg_mgr" in
-            apt-get) pkg="dnsutils" ;;
-            pacman) pkg="bind" ;;
-            apk | emerge) pkg="bind-tools" ;;
-            yum | dnf | zypper) pkg="bind-utils" ;;
-            esac
-            ;;
-        iconv)
-            case "$pkg_mgr" in
-            apk) pkg="musl-utils" ;;
-            *) error_and_exit "Which GNU/Linux do not have iconv built-in?" ;;
-            esac
-            ;;
         *) pkg=$cmd ;;
         esac
-    }
-
-    # 系统                       package名称                                    repo名称
-    # centos/alma/rocky/fedora   epel-release                                   epel
-    # oracle linux               oracle-epel-release                            ol9_developer_EPEL
-    # opencloudos                epol-release                                   EPOL
-    # anolis 23                  anolis-epao-release                            EPAO
-
-    # anolis 8
-    # [root@localhost ~]# yum search *ep*-release | grep -v next
-    # ========================== Name Matched: *ep*-release ==========================
-    # anolis-epao-release.noarch : EPAO Packages for Anolis OS 8 repository configuration
-    # epel-aliyuncs-release.noarch : Extra Packages for Enterprise Linux repository configuration
-
-    check_is_need_epel() {
-        is_need_epel() {
-            case "$pkg" in
-            dpkg) true ;;
-            jq) is_have_cmd yum && ! is_have_cmd dnf ;; # el7/ol7 的 jq 在 epel 仓库
-            *) false ;;
-            esac
-        }
-
-        get_epel_repo_name() {
-            # el7 不支持 yum repolist --all，要使用 yum repolist all
-            # el7 yum repolist 第一栏有 /x86_64 后缀，因此要去掉。而 el9 没有
-            $pkg_mgr repolist all | awk '{print $1}' | awk -F/ '{print $1}' | grep -Ei 'ep(el|ol|ao)$'
-        }
-
-        get_epel_pkg_name() {
-            # el7 不支持 yum list --available，要使用 yum list available
-            $pkg_mgr list available | grep -E '(.*-)?ep(el|ol|ao)-(.*-)?release' |
-                awk '{print $1}' | cut -d. -f1 | grep -v next | head -1
-        }
-
-        if is_need_epel; then
-            if ! epel=$(get_epel_repo_name); then
-                $pkg_mgr install -y "$(get_epel_pkg_name)"
-                epel=$(get_epel_repo_name)
-            fi
-            enable_epel="--enablerepo=$epel"
-        else
-            enable_epel=
-        fi
     }
 
     install_pkg_real() {
@@ -1143,17 +1030,8 @@ install_pkg() {
         echo "Installing package '$text'..."
 
         case $pkg_mgr in
-        dnf)
-            check_is_need_epel
-            dnf install $enable_epel -y --setopt=install_weak_deps=False $pkg
-            ;;
-        yum)
-            check_is_need_epel
-            yum install $enable_epel -y $pkg
-            ;;
-        emerge) emerge --oneshot $pkg ;;
-        pacman) pacman -Syu --noconfirm --needed $pkg ;;
-        zypper) zypper install -y $pkg ;;
+        dnf) dnf install -y --setopt=install_weak_deps=False $pkg ;;
+        yum) yum install -y $pkg ;;
         apk)
             add_community_repo_for_alpine
             apk add $pkg
@@ -1165,25 +1043,11 @@ install_pkg() {
             fi
             DEBIAN_FRONTEND=noninteractive apt-get install -y $pkg
             ;;
-        nix-env)
-            # 不指定 channel 会很慢，而且很占内存
-            if [ -z "$nix_updated" ]; then
-                nix-channel --update
-                nix_updated=1
-            fi
-            nix-env -iA nixos.$pkg
-            ;;
         esac
     }
 
     is_need_reinstall() {
         local cmd=$1
-
-        # gentoo 默认编译的 unsquashfs 不支持 xz
-        if [ "$cmd" = unsquashfs ] && is_have_cmd emerge && ! "$cmd" |& grep -wq xz; then
-            echo "unsquashfs not supported xz. rebuilding."
-            return 0
-        fi
 
         # busybox grep 不支持 -oP
         # busybox lsblk 不支持 -r -n --inverse
@@ -2345,8 +2209,6 @@ This script is outdated, please download reinstall.sh again.
     printf '%s\n' "${bbr:-0}" >"$initrd_dir/configs/bbr"
     printf '%s\n' "${ethx:-0}" >"$initrd_dir/configs/ethx"
     printf '%s\n' "${no_cloud_kernel:-0}" >"$initrd_dir/configs/no_cloud_kernel"
-    printf '%s\n' "${force_cn:-0}" >"$initrd_dir/configs/force_cn"
-    printf '%s\n' "${alpine_mirror:-}" >"$initrd_dir/configs/alpine_mirror"
     if is_grub_dir_linked; then
         printf '1\n' >"$initrd_dir/configs/link_grub_dir"
     else
@@ -2662,9 +2524,7 @@ EOF
             ssh_key_error_and_exit "SSH Key/File/Url \"$2\" is invalid."
         fi
 
-        # 保存 key
-        # 不用处理注释，可以支持写入 authorized_keys
-        # 安装 nixos 时再处理注释/空行，转成数组，再添加到 nix 配置文件中
+        # 保存公钥，直接写入 authorized_keys
         if [ -n "$ssh_keys" ]; then
             ssh_keys+=$'\n'
         fi
@@ -3003,16 +2863,7 @@ if is_use_local_grub; then
         error_and_exit "grub not found"
     fi
 
-    # nixos 手动执行 grub-mkconfig -o /boot/grub/grub.cfg 会丢失系统启动条目
-    # 正确的方法是修改 configuration.nix 的 boot.loader.grub.extraEntries
-    # 但是修改 configuration.nix 不是很好，因此改成修改 grub.cfg
-    if [ -x /nix/var/nix/profiles/system/bin/switch-to-configuration ]; then
-        # 生成 grub.cfg
-        /nix/var/nix/profiles/system/bin/switch-to-configuration boot
-        # 手动启用 41_custom
-        nixos_grub_home="$(dirname "$(readlink -f "$(get_cmd_path grub-mkconfig)")")/.."
-        $nixos_grub_home/etc/grub.d/41_custom >>$grub_cfg
-    elif is_have_cmd update-grub; then
+    if is_have_cmd update-grub; then
         update-grub
     else
         $grub-mkconfig -o $grub_cfg
@@ -3053,8 +2904,8 @@ if is_use_local_extlinux; then
     linux_cmd=LINUX
     initrd_cmd=INITRD
 else
-    linux_cmd="linux$efi"
-    initrd_cmd="initrd$efi"
+    linux_cmd=linux
+    initrd_cmd=initrd
 fi
 
 # 组合 cmdline 和 initrd 列表

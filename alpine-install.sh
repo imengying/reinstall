@@ -222,8 +222,8 @@ get_need_swap_size() {
     fi
 }
 
-cache_dmi_and_virt() {
-    if [ "${_dmi_and_virt_cached:-0}" != 1 ]; then
+cache_virt() {
+    if [ "${_virt_cached:-0}" != 1 ]; then
         apk add virt-what
         _virt=$(
             virt-what
@@ -231,14 +231,13 @@ cache_dmi_and_virt() {
                 echo virtio
             fi
         )
-        _dmi=$(dmidecode 2>/dev/null | grep -E '(Manufacturer|Asset Tag|Vendor): ' | awk -F': ' '{print $2}' || true)
-        _dmi_and_virt_cached=1
+        _virt_cached=1
         apk del virt-what
     fi
 }
 
 is_virt() {
-    cache_dmi_and_virt
+    cache_virt
     [ -n "$_virt" ]
 }
 
@@ -314,7 +313,6 @@ load_configs() {
         ethx=*) ethx=${str#*=} ;;
         no_cloud_kernel=*) no_cloud_kernel=${str#*=} ;;
         link_grub_dir=*) link_grub_dir=${str#*=} ;;
-        force_cn=*) force_cn=${str#*=} ;;
         esac
     done
 
@@ -330,7 +328,6 @@ load_configs() {
     [ -f /configs/ethx ] && ethx=$(get_config ethx)
     [ -f /configs/no_cloud_kernel ] && no_cloud_kernel=$(get_config no_cloud_kernel)
     [ -f /configs/link_grub_dir ] && link_grub_dir=$(get_config link_grub_dir)
-    [ -f /configs/force_cn ] && force_cn=$(get_config force_cn)
 
     ssh_port=${ssh_port:-22}
     timezone=${timezone:-Asia/Shanghai}

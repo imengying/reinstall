@@ -33,9 +33,10 @@ while i < len(s):
 print(",".join(map(str,out)))
 PY
 )
-      # 2) 语法检查
+      # 2) 语法检查（优先 dash，缺省回退 sh）
       printf '%s\n' "$cmd" > /tmp/_lint_cmd.sh
-      if dash -n /tmp/_lint_cmd.sh 2>/tmp/_lint_err; then syn=OK; else syn=FAIL; fail=1; fi
+      lint_sh=$(command -v dash 2>/dev/null || command -v sh)
+      if "$lint_sh" -n /tmp/_lint_cmd.sh 2>/tmp/_lint_err; then syn=OK; else syn=FAIL; fail=1; fi
       # 3) 关键步骤存在性（仅 late_command）
       keys=""
       if [ "$q" = preseed/late_command ]; then

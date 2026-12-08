@@ -275,13 +275,13 @@ test_by_nc() {
     fi
 }
 
-is_debian_kali() {
+is_debian_installer() {
     [ -f /etc/lsb-release ] || return 1
-    grep -Eiq 'Debian|Kali' /etc/lsb-release
+    grep -iq 'Debian' /etc/lsb-release
 }
 
 test_connect() {
-    if is_debian_kali; then
+    if is_debian_installer; then
         test_by_wget "$1" "$2" && return
     else
         test_by_nc "$1" "$2" && return
@@ -294,7 +294,7 @@ test_connect() {
     if echo "$2" | grep -Eiq '^https?://'; then
         return 1
     fi
-    if is_debian_kali; then
+    if is_debian_installer; then
         if echo "$2" | grep -Fq ':'; then
             test_by_wget "$1" "http://[$2]/"
         else
@@ -420,15 +420,13 @@ fi
 
 echo "Configuring $ethx ($mac_addr)..."
 
-# 不开启 lo 则 frp 无法连接 127.0.0.1 22
+# 开启 lo 与目标网卡
 ip link set dev lo up
-
-# 开启 ethx
 ip link set dev "$ethx" up
 sleep 1
 
 # 开启 dhcpv4/v6
-# debian / kali
+# Debian installer
 if [ -f /usr/share/debconf/confmodule ]; then
     # shellcheck source=/dev/null
     . /usr/share/debconf/confmodule
@@ -465,36 +463,10 @@ EOF
     db_subst netcfg/link_detect_progress interface "$ethx"
     db_progress INFO netcfg/link_detect_progress
 else
-    # 兜底分支使用 udhcpc/udhcpc6；避免额外后台守护进程改写租约
-    method=udhcpc
-
-    case "$method" in
-    udhcpc)
-        udhcpc -i "$ethx" -f -q -n || true
-        udhcpc6 -i "$ethx" -f -q -n || true
-        sleep $DNS_FILE_TIMEOUT # 好像不用等待写入 dns，但是以防万一
-        ;;
-    dhcpcd)
-        # https://gitlab.alpinelinux.org/alpine/aports/-/blob/master/main/dhcpcd/dhcpcd.pre-install
-        grep -q dhcpcd /etc/group || addgroup -S dhcpcd
-        grep -q dhcpcd /etc/passwd || adduser -S -D -H \
-            -h /var/lib/dhcpcd \
-            -s /sbin/nologin \
-            -G dhcpcd \
-            -g dhcpcd \
-            dhcpcd
-
-        # --noipv4ll 禁止生成 169.254.x.x
-        # 等待 DNS
-        dhcpcd --persistent --noipv4ll "$ethx" # 获取到 IP 后立即切换到后台
-        sleep $DNS_FILE_TIMEOUT                # 需要等待写入 dns
-        dhcpcd -x "$ethx"                      # 终止
-        # autoconf 和 accept_ra 会被 dhcpcd 自动关闭，因此需要重新打开
-        # 如果没重新打开，重新运行 dhcpcd 命令依然可以正常生成 slaac 地址和路由
-        sysctl -w "net.ipv6.conf.$ethx.autoconf=1"
-        sysctl -w "net.ipv6.conf.$ethx.accept_ra=1"
-        ;;
-    esac
+    # Alpine initramfs：使用一次性 udhcpc/udhcpc6，避免后台守护进程改写租约
+    udhcpc -i "$ethx" -f -q -n || true
+    udhcpc6 -i "$ethx" -f -q -n || true
+    sleep $DNS_FILE_TIMEOUT
 fi
 
 # 等待slaac
