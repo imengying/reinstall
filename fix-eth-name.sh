@@ -121,9 +121,9 @@ fix_ifupdown() {
                 line=$(printf '%s\n' "$line" | awk -v ethx="$ethx" '{$2=ethx; print}')
             fi
             ;;
-        *" dev e"*)
+        *" dev "*)
             if [ -n "$ethx" ]; then
-                line=$(printf '%s\n' "$line" | sed -E "s/[^[:space:]]+$/$ethx/")
+                line=$(printf '%s\n' "$line" | sed -E "s/([[:space:]]dev[[:space:]])[^[:space:];|&]+/\1$ethx/g")
             fi
             ;;
         *"/proc/sys/net/ipv6/conf/"*)
@@ -140,4 +140,46 @@ fix_ifupdown() {
     mv "$tmp_file" "$file"
 }
 
+fix_dhcpcd() {
+    file=/etc/dhcpcd.conf
+    tmp_file=$file.tmp
+
+    [ -f "$file" ] || return 0
+    grep -q '^# mac ' "$file" || return 0
+
+    rm -f "$tmp_file"
+    cp -p "$file" "$tmp_file"
+    true >"$tmp_file"
+
+    ethx=
+    while IFS= read -r line; do
+        del_this_line=false
+        case "$line" in
+        "# mac "*)
+            mac=$(printf '%s\n' "$line" | awk '{print $NF}')
+            matches=$(get_ethx_by_mac "$mac") || true
+            match_count=$(printf '%s\n' "$matches" | awk 'NF { count++ } END { print count+0 }')
+            if [ "$match_count" -ne 1 ]; then
+                echo "Expected one interface for MAC $mac, found $match_count." >&2
+                rm -f "$tmp_file"
+                return 1
+            fi
+            ethx=$(printf '%s\n' "$matches" | awk 'NF { print; exit }')
+            del_this_line=true
+            ;;
+        "interface "*)
+            if [ -n "$ethx" ]; then
+                line=$(printf '%s\n' "$line" | awk -v ethx="$ethx" '{$2=ethx; print}')
+            fi
+            ;;
+        esac
+        if ! $del_this_line; then
+            printf '%s\n' "$line" >>"$tmp_file"
+        fi
+    done <"$file"
+
+    mv "$tmp_file" "$file"
+}
+
 fix_ifupdown
+fix_dhcpcd

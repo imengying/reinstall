@@ -9,7 +9,7 @@ set -eE
 
 # 用于判断 reinstall.sh 与 alpine-install.sh 是否兼容
 # shellcheck disable=SC2034
-SCRIPT_VERSION=4BACD833-A585-23BA-6CBB-9AA4E08E0005
+SCRIPT_VERSION=4BACD833-A585-23BA-6CBB-9AA4E08E0006
 
 EFI_UUID=C12A7328-F81F-11D2-BA4B-00A0C93EC93B
 
@@ -1023,13 +1023,19 @@ install_alpine() {
         chroot /os sed -i '/^#slaac hwaddr/s/^#//' /etc/dhcpcd.conf
     fi
 
-    # 回填经探测可用的 DNS；若 DHCP DNS 失效则通过 dhcpcd 强制覆盖
+    # 回填经探测可用的 DNS 与 dhcpcd 规则（含禁用双栈 IPv6 抢配和失效 DNS 覆盖）
     if [ -s /configs/resolv.conf ]; then
         cp -f /configs/resolv.conf /os/etc/resolv.conf
     fi
-    if [ -s /configs/dhcpcd-dns.conf ] && [ -f /os/etc/dhcpcd.conf ]; then
-        cat /configs/dhcpcd-dns.conf /os/etc/dhcpcd.conf >/os/etc/dhcpcd.conf.reinstall
-        mv -f /os/etc/dhcpcd.conf.reinstall /os/etc/dhcpcd.conf
+    if [ -f /os/etc/dhcpcd.conf ]; then
+        if [ -s /configs/dhcpcd-global.conf ]; then
+            cat /configs/dhcpcd-global.conf /os/etc/dhcpcd.conf >/os/etc/dhcpcd.conf.reinstall
+            mv -f /os/etc/dhcpcd.conf.reinstall /os/etc/dhcpcd.conf
+        fi
+        if [ -s /configs/dhcpcd-ifaces.conf ]; then
+            printf '\n' >>/os/etc/dhcpcd.conf
+            cat /configs/dhcpcd-ifaces.conf >>/os/etc/dhcpcd.conf
+        fi
     fi
 
     # 确保目标系统 initramfs 包含 btrfs 模块（避免 musl ERE 不支持 \b）

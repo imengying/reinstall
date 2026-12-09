@@ -12,7 +12,7 @@ jsdelivr_confhome=https://cdn.jsdelivr.net/gh/imengying/reinstall@main
 confhome=$github_confhome
 
 # 用于判断 reinstall.sh 与 trans.sh / alpine-install.sh 是否兼容
-SCRIPT_VERSION=4BACD833-A585-23BA-6CBB-9AA4E08E0005
+SCRIPT_VERSION=4BACD833-A585-23BA-6CBB-9AA4E08E0006
 
 # 强制 linux 程序输出英文，防止 grep 不到想要的内容
 # https://www.gnu.org/software/gettext/manual/html_node/The-LANGUAGE-variable.html

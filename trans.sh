@@ -8,7 +8,7 @@ set -e
 
 # 用于判断 reinstall.sh 和 trans.sh 是否兼容
 # shellcheck disable=SC2034
-SCRIPT_VERSION=4BACD833-A585-23BA-6CBB-9AA4E08E0005
+SCRIPT_VERSION=4BACD833-A585-23BA-6CBB-9AA4E08E0006
 
 TRUE=0
 FALSE=1
@@ -309,6 +309,21 @@ EOF
             done
         fi
 
+        # 若已启用 IPv4 stanza 且需要禁用 RA/autoconf，在网卡拉 UP 前就通过 pre-up 关闭，
+        # 避免进入下一段 inet6 stanza 之前先被内核 SLAAC 抢配地址。
+        if $has_ipv4_iface; then
+            if should_disable_accept_ra; then
+                cat <<EOF >>$conf_file
+    pre-up echo 0 >/proc/sys/net/ipv6/conf/$ethx/accept_ra
+EOF
+            fi
+            if should_disable_autoconf; then
+                cat <<EOF >>$conf_file
+    pre-up echo 0 >/proc/sys/net/ipv6/conf/$ethx/autoconf
+EOF
+            fi
+        fi
+
         # ipv6
         has_ipv6_iface=false
         if is_slaac; then
@@ -347,8 +362,8 @@ EOF
                 # 注释最后一行，也就是 gateway
                 sed -Ei '$s/^( *)/\1# /' "$conf_file"
                 cat <<EOF >>$conf_file
-    post-up ip route add $ipv6_gateway dev $ethx
-    post-up ip route add default via $ipv6_gateway dev $ethx
+    post-up ip -6 route replace $ipv6_gateway dev $ethx
+    post-up ip -6 route replace default via $ipv6_gateway dev $ethx
 EOF
             fi
 
@@ -356,15 +371,20 @@ EOF
             if [ -n "$ipv6_extra_addrs" ]; then
                 printf '%s\n' "$ipv6_extra_addrs" | tr ',' '\n' | while IFS= read -r addr; do
                     if [ -n "$addr" ]; then
-                        echo "    post-up ip -6 addr add $addr dev $ethx" >>$conf_file
+                        if [ "$distro" = alpine ]; then
+                            # BusyBox ip addr 不支持 replace，用 || true 保证幂等
+                            echo "    post-up ip -6 addr add $addr dev $ethx || true" >>$conf_file
+                        else
+                            echo "    post-up ip -6 addr replace $addr dev $ethx" >>$conf_file
+                        fi
                     fi
                 done
             fi
         fi
 
         # accept_ra/autoconf 必须属于有效的 iface stanza。
-        # Alpine 使用 pre-up 写 /proc/sys，在已有 IPv4 stanza 时直接附着；
-        # 仅当 v4/v6 均无 stanza 时再补 manual。Debian 则要求挂在 IPv6 stanza 下。
+        # Alpine 使用 pre-up 写 /proc/sys（若存在 IPv4 stanza 已在上方写入，避免重复）；
+        # Debian 在 IPv6 stanza 下同时保留声明式的 accept_ra/autoconf 选项。
         if should_disable_accept_ra || should_disable_autoconf; then
             if [ "$distro" = alpine ]; then
                 if ! $has_ipv4_iface && ! $has_ipv6_iface; then
@@ -388,9 +408,11 @@ EOF
         # 禁用 ra
         if should_disable_accept_ra; then
             if [ "$distro" = alpine ]; then
-                cat <<EOF >>$conf_file
+                if ! $has_ipv4_iface; then
+                    cat <<EOF >>$conf_file
     pre-up echo 0 >/proc/sys/net/ipv6/conf/$ethx/accept_ra
 EOF
+                fi
             else
                 cat <<EOF >>$conf_file
     accept_ra 0
@@ -401,9 +423,11 @@ EOF
         # 禁用 autoconf
         if should_disable_autoconf; then
             if [ "$distro" = alpine ]; then
-                cat <<EOF >>$conf_file
+                if ! $has_ipv4_iface; then
+                    cat <<EOF >>$conf_file
     pre-up echo 0 >/proc/sys/net/ipv6/conf/$ethx/autoconf
 EOF
+                fi
             else
                 cat <<EOF >>$conf_file
     autoconf 0
@@ -418,7 +442,8 @@ create_dns_config() {
     local family dns dns_list fallback option all_dns=
     mkdir -p "$config_dir"
     : >"$config_dir/dhclient-dns.conf"
-    : >"$config_dir/dhcpcd-dns.conf"
+    : >"$config_dir/dhcpcd-global.conf"
+    : >"$config_dir/dhcpcd-ifaces.conf"
     # 保留搜索域等非 nameserver 配置，并合并各网卡检测后的 DNS。
     if [ -f "$resolver" ]; then
         sed '/^nameserver[[:space:]]/d' "$resolver" >"$config_dir/resolv.conf"
@@ -456,7 +481,37 @@ create_dns_config() {
         # 多网卡的最后一次 DHCP 不应覆盖前面已经选好的 DNS。
         cat "$config_dir/resolv.conf" >"$resolver"
         if [ -s "$config_dir/dhclient-dns.conf" ]; then
-            echo "static domain_name_servers=$all_dns" >"$config_dir/dhcpcd-dns.conf"
+            echo "static domain_name_servers=$all_dns" >>"$config_dir/dhcpcd-global.conf"
+        fi
+    fi
+
+    # Debian 13 / Alpine 使用双栈 dhcpcd：若某网卡走 inet dhcp 但 IPv6 为静态或禁用了 RA/autoconf，
+    # 必须禁止 dhcpcd 在用户态发 RS / 收 DHCPv6，否则会抢配 IPv6 地址导致 ifup 报 address already assigned。
+    local any_dynamic_v6=false any_noipv6=false
+    for ethx in $(get_eths); do
+        _ra=
+        if is_slaac || is_dhcpv6; then
+            any_dynamic_v6=true
+        elif is_dhcpv4 && { is_staticv6 || should_disable_accept_ra || should_disable_autoconf; }; then
+            any_noipv6=true
+        fi
+    done
+    if $any_noipv6; then
+        if ! $any_dynamic_v6; then
+            echo "noipv6" >>"$config_dir/dhcpcd-global.conf"
+        else
+            for ethx in $(get_eths); do
+                _ra=
+                if is_dhcpv4 && ! is_slaac && ! is_dhcpv6 &&
+                    { is_staticv6 || should_disable_accept_ra || should_disable_autoconf; }; then
+                    get_netconf_to mac_addr
+                    {
+                        echo "# mac $mac_addr"
+                        echo "interface $ethx"
+                        echo "noipv6"
+                    } >>"$config_dir/dhcpcd-ifaces.conf"
+                fi
+            done
         fi
     fi
 }
